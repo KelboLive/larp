@@ -12,6 +12,13 @@
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe inspect <file> [--imports] [--exports]` | Summarises one PE image: headers, sections, imports, TLS, and build id. `--imports` / `--exports` list every imported / exported function. |
+| `larp.exe census [paths...] [--strict] [--missing]` | Aggregates the imports of every PE image under the given paths (default `LARP_GAME_DIR`) and shows which ones the runtime covers. `--strict` does not count host pass-through as covered; `--missing` lists every missing `dll!function`, most used first. |
+| `larp.exe lib-exports <lib> [--list]` | Lists the `dll!export` pairs an import library describes. `--list` lists every export, not just the per-DLL counts. |
+| `larp.exe shader-info <paths...> [--verbose] [--disasm]` | Finds shader containers in files or directories (also inside engine archives, if uncompressed) and reports their layout. `--verbose` prints one line per container; `--disasm` also lists the decoded native instructions (implies `--verbose`). |
+| `larp.exe translate <paths...> [--validate] [--pipelines] [--list] [--jobs <N>]` | Runs every shader found (containers, SGD5 files) through the translator and reports what it cannot handle yet. `--validate` checks emitted DXIL with `dxil.dll`'s validator (`LARP_DXIL`, else the newest Windows SDK's); `--pipelines` also creates a host D3D12 pipeline for each emitted shader; `--list` prints one line per program and outcome; `--jobs <N>` sets worker threads (default: every logical core). |
+
+> **Cache/data paths (#512):** a direct `larp.exe` run honors `LARP_CACHE_DIR` and `LARP_DATA_DIR`, and `larp.exe config` prints the paths it resolved (with a `POLICY VIOLATION` line if one is inside the source tree). The packaged Windows `bin\launch.ps1` in the release zip may reset them; that release-packaging fix is separate from this repository. See the [FAQ](faq.md#9-where-are-the-cache-and-data-folders-and-can-i-move-them) for keeping the cache outside the package tree.
 
 ---
 
@@ -23,6 +30,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS_INI` | `<path>` | unset | Full path to a custom `controls.ini`. When unset, larp searches `Larp\controls.ini`, `Larp\data\7952987A\controls.ini`, `bin\controls.ini`, then the working directory; `F10 -> Controls` saves to this path. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
@@ -38,6 +46,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 |---|---|---|---|
 | `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On retail build 1.0.2.1, `3440x1440` enables native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
+| `LARP_STRETCH` | `0`, `1` | `0` | Set `1` to stretch the output over the whole window instead of keeping the picture's aspect ratio. Without it, a monitor whose aspect differs from the output's (16:10, 21:9, 32:9) gets black bars so pixels stay square. Also the `stretch` row in the `F10` menu. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips the intro movie at start (the 3840x2160, 450-frame first movie), straight to the menu. No later movie is skipped. |
@@ -76,6 +85,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
 | `LARP_WINE_NO_SPARSE` | `0`, `1` | `1` under Wine, `0` elsewhere | No reserved (tiled) buffers: ray tracing structure memory, the positions pool and streamed geometry buffers are made whole. Works around an NVIDIA driver GPU VA mapping failure under Proton + vkd3d-proton (`intermapRegisterDmaMapping: Failed to insert new mapping node`) that took the whole PC down. `0` = keep reserved buffers. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
+| `LARP_PERF_OVERLAY` | `0`, `1` | `0` | Shows the performance panel (frame rate/frame time, GPU busy, memory, pipeline counts) in the output's top-left corner from the start. `F9` toggles it; also the `perf_overlay` row in the `F10` menu. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |

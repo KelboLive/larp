@@ -69,3 +69,10 @@ Two possibilities:
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
 - The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+
+---
+
+### 9. Where are the cache and data folders, and can I move them?
+- **Default locations:** a direct `larp.exe` run keeps derived data in `%LOCALAPPDATA%\larp\cache` and persistent data in `%LOCALAPPDATA%\larp\data` (on Linux, the XDG cache/home equivalent). The packaged launchers instead point `LARP_CACHE_DIR` and `LARP_DATA_DIR` at the `cache\` and `data\` folders inside your `Larp\` package.
+- **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` before starting `larp.exe`. Run `larp.exe config` to see the paths actually in use (it also flags any path inside the source tree). Keep both outside the package/source tree so a package update or re-extract cannot overwrite them: `cache\` is safe to delete and rebuild at any time, while `data\` holds saves and storage.
+- **#512 caveat:** direct `larp.exe` runs honor these variables and `larp.exe config` shows them, but the packaged Windows `bin\launch.ps1` in the release zip may reset them. That release-packaging fix is separate from this repository, so until the package is updated, set the variables after `launch.ps1` runs or launch `larp.exe` directly.
