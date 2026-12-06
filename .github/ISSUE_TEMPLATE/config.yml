@@ -1,0 +1,13 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup and quick start
+    url: https://github.com/gamingwithhomie/larp/blob/main/docs/setup-and-quickstart.md
+    about: Folder layout, required files, launchers, VRAM presets, and save migration.
+
+  - name: FAQ and common fixes
+    url: https://github.com/gamingwithhomie/larp/blob/main/docs/faq.md
+    about: RAM/FPS behavior, ray tracing, resolution defaults, and common launcher mistakes.
+
+  - name: Troubleshooting, exit codes, and crashes
+    url: https://github.com/gamingwithhomie/larp/blob/main/docs/troubleshooting-and-crashes.md
+    about: Look up an exit code or crash offset before opening an issue.

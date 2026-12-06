@@ -1,0 +1,151 @@
+name: Bug report
+description: Report a crash, rendering problem, performance issue, or other defect in larp.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please read the
+        [FAQ](https://github.com/gamingwithhomie/larp/blob/main/docs/faq.md) and
+        [troubleshooting guide](https://github.com/gamingwithhomie/larp/blob/main/docs/troubleshooting-and-crashes.md)
+        first; many common exit codes and crashes are covered there.
+
+        **Do not attach game files, game-derived data, or an unsanitized log
+        archive.** This project does not distribute the game, and issues are
+        public. Generate logs with `larp.exe zip-logs` and inspect the archive
+        before uploading it.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      description: The exact graphics card model, including laptop/mobile or integrated GPU if relevant.
+      placeholder: "NVIDIA GeForce RTX 4070 / AMD Radeon RX 9070 XT / Intel Arc B580"
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: Driver version
+      description: The GPU driver version, not the larp version. Include the vendor and branch if known.
+      placeholder: "566.36 (NVIDIA) / 24.12.1 (AMD) / 32.0.101.6314 (Intel)"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU
+      description: The exact CPU model.
+      placeholder: "AMD Ryzen 7 7800X3D / Intel Core i7-13700K"
+    validations:
+      required: true
+
+  - type: input
+    id: ram
+    attributes:
+      label: RAM
+      description: Installed system memory, and whether XMP/EXPO is enabled if you know.
+      placeholder: "32 GB DDR5-6000 (XMP enabled)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: launcher
+    attributes:
+      label: Launcher
+      description: Which launcher script/profile did you use?
+      options:
+        - series-s
+        - series-x
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Are you running on Windows or Linux via Proton/Wine?
+      options:
+        - Windows
+        - Proton (Linux)
+    validations:
+      required: true
+
+  - type: input
+    id: game_build
+    attributes:
+      label: Game build
+      description: The title build reported in the logs or settings (for example 1.0.2.1). Do not guess.
+      placeholder: "1.0.2.1"
+    validations:
+      required: true
+
+  - type: input
+    id: error
+    attributes:
+      label: Exact error or exit code
+      description: Copy the exact message and code from the console, log, or crash log. Include hex values where shown.
+      placeholder: "exit -2005270523 (0x887A0005), or 'WaterTarget: no host copy'"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps from launching larp. Include whether a save was loaded and which area/mission was active.
+      placeholder: |
+        1. Run series-s.cmd
+        2. Wait for shader compilation to reach 100%
+        3. Load a save at ...
+        4. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (larp.exe zip-logs)
+      description: |
+        Run `larp.exe zip-logs` in your `Larp\bin` folder, then attach the
+        generated `Larp\logs\larp-logs-*.zip` here (drag and drop).
+
+        The archive has your Windows username path stripped, but inspect it
+        before sharing and redact any other personal information. Do not paste
+        the entire log inline unless the archive cannot be attached.
+    validations:
+      required: true
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Relevant options.ini / settings.ini snippets
+      description: |
+        Paste only the relevant lines (for example resolution, stream_budget,
+        upscaler, or overridden graphics settings). If this issue does not
+        involve them, write "not applicable".
+      placeholder: |
+        stream_budget = 2500
+        resolution = 1920x1080
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that helps, such as recent changes, mods loaded, overlay tools, or whether the problem is reproducible.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I have not attached game files or game-derived data.
+          required: true
+        - label: I have inspected the log archive and removed personal information.
+          required: true
