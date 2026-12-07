@@ -601,6 +601,8 @@ mod tests {
             matches!(err, PeError::Malformed(_)),
             "expected Malformed, got {err:?}"
         );
+    }
+
     #[test]
     fn parses_minimal_pe32_plus_and_rejects_malformed_or_wrong_machine_data() {
         let info = ImageInfo::parse(&minimal_pe(MACHINE_AMD64)).unwrap();
