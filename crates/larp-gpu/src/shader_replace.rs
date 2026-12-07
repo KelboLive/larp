@@ -324,6 +324,36 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
     }
 }
 
+/// What `LARP_SHADER_REPLACE` says, for a preflight (`larp doctor`) that
+/// reads no files. It follows the same order the runtime does: an off value
+/// before a named folder, and a blank value as unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Configured {
+    /// `0`, `off` or `none`: no replacement is read and the default folders
+    /// are not looked for.
+    Disabled,
+    /// A named folder, its surrounding spaces left out as [`named_folder`]
+    /// does.
+    Folder(PathBuf),
+    /// Unset or blank: [`candidates`] are looked for beside the executable.
+    Default,
+}
+
+/// Reads `LARP_SHADER_REPLACE` as [`switched_off`] and [`named_folder`] do,
+/// without opening a file.
+pub fn configured() -> Configured {
+    if switched_off() {
+        return Configured::Disabled;
+    }
+    match std::env::var_os("LARP_SHADER_REPLACE") {
+        Some(value) => match named_folder(&value) {
+            Some(dir) => Configured::Folder(dir),
+            None => Configured::Default,
+        },
+        None => Configured::Default,
+    }
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
@@ -1249,6 +1279,22 @@ mod tests {
         // which the build never writes.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
         assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+    }
+
+    #[test]
+    fn off_values_and_named_folders_follow_the_runtimes_normalisation() {
+        use std::path::PathBuf;
+        for value in ["0", "off", "OFF", " none ", "None"] {
+            assert!(super::off_value(value), "{value}");
+        }
+        for value in ["1", "on", " shader-replace"] {
+            assert!(!super::off_value(value), "{value}");
+        }
+        assert_eq!(
+            super::named_folder(std::ffi::OsStr::new("  D:\\a b\\  ")),
+            Some(PathBuf::from("D:\\a b"))
+        );
+        assert_eq!(super::named_folder(std::ffi::OsStr::new("   ")), None);
     }
 
     #[test]

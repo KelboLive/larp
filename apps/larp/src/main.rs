@@ -164,8 +164,8 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Check the runtime folder, cache/data folders, game files and
-    /// settings; print PASS/WARN/FAIL with fixes.
+    /// Check the runtime folder, cache/data/logs folders and the pipeline
+    /// cache folder; print PASS/WARN/FAIL with fixes.
     Doctor {
         /// The game folder, in place of `LARP_GAME_DIR`.
         #[arg(long, value_name = "DIR")]

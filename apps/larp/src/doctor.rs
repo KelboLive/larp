@@ -160,7 +160,7 @@ pub(crate) struct Layout {
     pub data_dir: PathBuf,
     pub cache_from_env: bool,
     pub data_from_env: bool,
-    pub shader_replace_env: Option<PathBuf>,
+    pub shader_replace: larp_gpu::shader_replace::Configured,
     pub pipeline_env: Option<PathBuf>,
     pub dlss_env: Option<PathBuf>,
     pub fsr_env: Option<PathBuf>,
@@ -185,12 +185,6 @@ impl Layout {
         };
         let cli_game = cli_game.filter(|p| !p.as_os_str().is_empty());
         let game_dir = cli_game.or(cfg.game_dir);
-        let shader_replace_env = env_path("LARP_SHADER_REPLACE").filter(|p| {
-            !matches!(
-                p.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "none"
-            )
-        });
         Layout {
             exe,
             bin,
@@ -200,7 +194,7 @@ impl Layout {
             data_dir: cfg.data_dir,
             cache_from_env: std::env::var_os("LARP_CACHE_DIR").is_some_and(|v| !v.is_empty()),
             data_from_env: std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty()),
-            shader_replace_env,
+            shader_replace: larp_gpu::shader_replace::configured(),
             pipeline_env: env_path("LARP_PIPELINE_CACHE_DIR"),
             dlss_env: env_path("LARP_DLSS_PATH"),
             fsr_env: env_path("LARP_FSR_PATH"),
@@ -266,9 +260,19 @@ fn check_exe_location(layout: &Layout) -> Check {
 }
 
 fn check_shader_replace(layout: &Layout) -> Check {
-    let (dir, source) = match &layout.shader_replace_env {
-        Some(dir) => (dir.clone(), "LARP_SHADER_REPLACE"),
-        None => (layout.bin.join("shader-replace"), "bin\\shader-replace"),
+    use larp_gpu::shader_replace::Configured;
+    let (dir, source) = match &layout.shader_replace {
+        // The runtime reads an off value as "no replacements", not as the
+        // default folder; say so instead of passing the packaged folder.
+        Configured::Disabled => {
+            return Check::warn(
+                "shader-replace",
+                "off (LARP_SHADER_REPLACE=0/off/none): the title loads no replacement shaders",
+                "Unset LARP_SHADER_REPLACE, or name the packaged shader-replace folder, to load replacements.",
+            );
+        }
+        Configured::Folder(dir) => (dir.clone(), "LARP_SHADER_REPLACE"),
+        Configured::Default => (layout.bin.join("shader-replace"), "bin\\shader-replace"),
     };
     if !dir.is_dir() {
         return Check::fail(
@@ -464,20 +468,57 @@ fn probe_writable(path: &Path) -> Writable {
 }
 
 fn probe_file(dir: &Path) -> std::io::Result<()> {
+    for _ in 0..16 {
+        let name = format!(
+            ".larp-doctor-{}-{}.tmp",
+            std::process::id(),
+            probe_next()
+        );
+        match probe_named(dir, &name) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every probe name larp doctor tried is taken",
+    ))
+}
+
+fn probe_next() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = format!(
-        ".larp-doctor-{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let file = dir.join(name);
-    let mut created = fs::File::create(&file)?;
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Removes the probe however the write ends, including a panic.
+struct Probe(PathBuf);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Writes one probe under `name` and removes it. `create_new` never opens an
+/// existing file, so a stale name with our PID is reported, not truncated;
+/// the file is removed before the write result is returned, and a failed
+/// removal is reported rather than ignored.
+fn probe_named(dir: &Path, name: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    created.write_all(b"larp doctor")?;
-    drop(created);
-    let _ = fs::remove_file(&file);
-    Ok(())
+    let path = dir.join(name);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let probe = Probe(path.clone());
+    let written = file.write_all(b"larp doctor");
+    drop(file);
+    let removed = fs::remove_file(&path);
+    drop(probe);
+    written?;
+    removed
 }
 
 fn check_cache(layout: &Layout) -> Check {
@@ -583,17 +624,16 @@ fn check_pipeline(layout: &Layout) -> Check {
         let bytes = fs::read(path).ok()?;
         last_value(&ini_entries(&decode_text(&bytes)), "pipeline_cache_dir").map(str::to_owned)
     });
-    let Some((dir, from)) = larp_core::config::pipelines_override(env, setting.as_deref()) else {
-        return Check::pass(
-            "pipeline cache",
-            format!("default: {}", layout.cache_dir.join("pipelines").display()),
-        );
-    };
-    let source = match from {
-        larp_core::config::PipelinesFrom::Env => "LARP_PIPELINE_CACHE_DIR".to_owned(),
-        larp_core::config::PipelinesFrom::Settings => {
-            "pipeline_cache_dir in settings.ini".to_owned()
+    // The default is a real folder too: a writable cache root says nothing
+    // about an existing, writable `pipelines` subfolder.
+    let (dir, source) = match larp_core::config::pipelines_override(env, setting.as_deref()) {
+        Some((dir, larp_core::config::PipelinesFrom::Env)) => {
+            (dir, "LARP_PIPELINE_CACHE_DIR".to_owned())
         }
+        Some((dir, larp_core::config::PipelinesFrom::Settings)) => {
+            (dir, "pipeline_cache_dir in settings.ini".to_owned())
+        }
+        None => (layout.cache_dir.join("pipelines"), "default".to_owned()),
     };
     if let Err(e) = larp_core::ensure_outside_repo(&dir) {
         return Check::fail(
@@ -617,31 +657,15 @@ fn check_pipeline(layout: &Layout) -> Check {
     }
 }
 
+/// The current title's `settings.ini`, if its title ID is known. Without a
+/// game folder the ID is unknown, and another title's settings must not be
+/// read as this one's.
 fn settings_files(layout: &Layout) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut add = |path: PathBuf| {
-        if path.is_file() && !files.contains(&path) {
-            files.push(path);
-        }
+    let Some(id) = title_id(layout) else {
+        return Vec::new();
     };
-    if let Some(id) = title_id(layout) {
-        add(layout
-            .data_dir
-            .join(format!("{id:08X}"))
-            .join("settings.ini"));
-    }
-    if let Ok(entries) = fs::read_dir(&layout.data_dir) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            add(dir.join("settings.ini"));
-        }
-    }
-    files
+    let path = layout.data_dir.join(format!("{id:08X}")).join("settings.ini");
+    if path.is_file() { vec![path] } else { Vec::new() }
 }
 
 fn title_id(layout: &Layout) -> Option<u32> {
@@ -722,7 +746,7 @@ mod tests {
             data_dir: root.join("data"),
             cache_from_env: false,
             data_from_env: false,
-            shader_replace_env: None,
+            shader_replace: larp_gpu::shader_replace::Configured::Default,
             pipeline_env: None,
             dlss_env: None,
             fsr_env: None,
@@ -762,13 +786,23 @@ mod tests {
         touch(&bin.join("fsr").join("amd_fidelityfx_dx12.dll"), b"x");
         touch(&bin.join("SDL3.dll"), b"x");
         fs::create_dir_all(root.join("cache")).expect("cache");
+        fs::create_dir_all(root.join("cache").join("pipelines")).expect("pipelines");
         fs::create_dir_all(root.join("data").join("7952987A")).expect("data");
+        // The title ID names the settings folder; doctor reads only this
+        // title's settings.
+        let game = root.join("game");
+        touch(
+            &game.join("MicrosoftGame.config"),
+            b"<Game><TitleId>7952987A</TitleId></Game>",
+        );
 
         touch(
             &root.join("data").join("7952987A").join("settings.ini"),
             b"[picture]\nresolution = 2560x1440\nupscaler = off\n[layer]\npipeline_cache_dir = default\n",
         );
-        layout(root, &exe)
+        let mut layout = layout(root, &exe);
+        layout.game_dir = Some(game);
+        layout
     }
 
     #[test]
@@ -910,5 +944,74 @@ mod tests {
         assert!(!json.contains("host-user"), "{json}");
         assert!(!json.contains(r"Users\Example"), "{json}");
         assert_eq!(json.matches("<user>").count(), 4, "{json}");
+    }
+
+    #[test]
+    fn an_explicit_shader_replacement_off_is_reported_as_off() {
+        let root = scratch("shader-off");
+        let mut layout = complete_runtime(&root);
+        layout.shader_replace = larp_gpu::shader_replace::Configured::Disabled;
+        let report = inspect(&layout);
+        let check = find(&report, "shader-replace");
+        assert_eq!(check.level, Level::Warn, "{check:?}");
+        assert!(check.detail.contains("off"), "{}", check.detail);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_default_pipelines_folder_is_probed_too() {
+        let root = scratch("default-pipes");
+        let layout = complete_runtime(&root);
+        fs::remove_dir(root.join("cache").join("pipelines")).expect("pipelines removed");
+        let report = inspect(&layout);
+        let check = find(&report, "pipeline cache");
+        assert_eq!(check.level, Level::Warn, "{check:?}");
+        assert!(check.detail.contains("does not exist yet"), "{}", check.detail);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn another_titles_settings_are_not_read_without_a_title_id() {
+        let root = scratch("no-title");
+        let mut layout = complete_runtime(&root);
+        layout.game_dir = None;
+        let source = root.join("source");
+        fs::create_dir_all(&source).expect("source");
+        touch(&source.join(".larp-root"), b"");
+        let other = root.join("data").join("DEADBEEF");
+        fs::create_dir_all(&other).expect("other title");
+        touch(
+            &other.join("settings.ini"),
+            format!(
+                "[layer]\npipeline_cache_dir = {}\n",
+                source.join("pipes").display()
+            )
+            .as_bytes(),
+        );
+
+        let report = inspect(&layout);
+        let check = find(&report, "pipeline cache");
+        assert_eq!(check.level, Level::Pass, "{check:?}");
+        assert!(check.detail.contains("default"), "{}", check.detail);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_probe_name_that_is_taken_is_never_truncated() {
+        let root = scratch("probe");
+        let path = root.join(".larp-doctor-probe.tmp");
+        fs::write(&path, b"keep").expect("the existing file");
+        let error = probe_named(&root, ".larp-doctor-probe.tmp").expect_err("the name is taken");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).expect("the file"), b"keep");
+        assert_eq!(fs::read_dir(&root).expect("the folder").count(), 1);
+    }
+
+    #[test]
+    fn the_probe_leaves_no_file_behind() {
+        let root = scratch("probe-clean");
+        probe_file(&root).expect("a probe");
+        assert_eq!(fs::read_dir(&root).expect("the folder").count(), 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
