@@ -270,14 +270,33 @@ mod tests {
         let mut set = BTreeSet::new();
         let mut rest = text;
         while let Some((_, after_open)) = rest.split_once('{') {
-            if let Some((token, after_close)) = after_open.split_once('}') {
-                set.insert(token);
-                rest = after_close;
-            } else {
-                break;
+            // `{{` is a literal `{`, not the start of a placeholder.
+            if let Some(after_escape) = after_open.strip_prefix('{') {
+                rest = after_escape;
+                continue;
             }
+            let Some((token, after_close)) = after_open.split_once('}') else {
+                break;
+            };
+            // `{}` is literal text in this formatter, not a placeholder.
+            if !token.is_empty() {
+                set.insert(token);
+            }
+            rest = after_close;
         }
         set
+    }
+
+    #[test]
+    fn placeholders_skip_escaped_braces_and_keep_adjacent_tokens() {
+        assert!(placeholders("{{0}}").is_empty());
+        assert_eq!(placeholders("{{{0}}}").into_iter().collect::<Vec<_>>(), ["0"]);
+        assert_eq!(placeholders("{0}{1}").into_iter().collect::<Vec<_>>(), ["0", "1"]);
+        assert_eq!(
+            placeholders("{0} {{1}} {2}").into_iter().collect::<Vec<_>>(),
+            ["0", "2"]
+        );
+        assert!(placeholders("{}").is_empty());
     }
 
     #[test]
