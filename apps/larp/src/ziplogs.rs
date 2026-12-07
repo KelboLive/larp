@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
+pub(crate) fn sanitize_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut copied = 0;
     let sep = ['/', '\\'];
@@ -112,7 +112,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
 /// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
 /// in U+FFFD for it.
-fn decode_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
