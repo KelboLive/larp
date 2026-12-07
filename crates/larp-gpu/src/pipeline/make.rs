@@ -1674,9 +1674,10 @@ impl WarmKind {
 /// Classifies a start by `loaded` successful creations from blobs and
 /// `compiled` made without one. A cold rebuild makes nearly everything
 /// without a blob, as after a one-time blob-identity change; a warm start
-/// loads at least a quarter of that count from blobs.
+/// loads at least a quarter of all completed pipelines (`loaded + compiled`)
+/// from blobs, so `3 * loaded >= compiled`.
 fn warm_kind(loaded: u64, compiled: u64) -> WarmKind {
-    if loaded > 0 && loaded.saturating_mul(4) >= compiled {
+    if loaded > 0 && loaded.saturating_mul(3) >= compiled {
         WarmKind::WarmReuse
     } else {
         WarmKind::ColdRebuild
@@ -2741,12 +2742,16 @@ mod tests {
     fn warm_kind_separates_reuse_from_a_cold_rebuild() {
         assert_eq!(warm_kind(0, 88_000), WarmKind::ColdRebuild);
         assert_eq!(warm_kind(0, 1), WarmKind::ColdRebuild);
+        // A quarter of all completed pipelines (loaded + compiled) is warm;
+        // one in five is not, even though it is one load per four compiles.
+        assert_eq!(warm_kind(1, 3), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(1, 4), WarmKind::ColdRebuild);
         assert_eq!(warm_kind(1, 5), WarmKind::ColdRebuild);
-        assert_eq!(warm_kind(1, 4), WarmKind::WarmReuse);
         assert_eq!(warm_kind(88_000, 0), WarmKind::WarmReuse);
         assert_eq!(warm_kind(88_000, 4_000), WarmKind::WarmReuse);
         assert_eq!(warm_kind(0, 0), WarmKind::ColdRebuild);
         assert_eq!(warm_kind(u64::MAX, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(u64::MAX, u64::MAX), WarmKind::WarmReuse);
     }
 
     #[test]
