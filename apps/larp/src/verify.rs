@@ -1,23 +1,57 @@
-//! `larp verify`: is this game dump laid out like a supported build?
+//! `larp verify`: is this game dump a supported, complete build?
 //!
-//! The dump-layout half of the game-build contract: the folder,
-//! `game_scarlett_master.exe`, `MicrosoftGame.config`, `pack\` and the
-//! top-level `.rpf` archives. The executable build hash and the `data\ttdb`
-//! tables are a follow-up. The runtime layout, configuration and toolchain
-//! are `larp doctor`'s contract.
+//! This is the game-build and dump-completeness contract: the BLAKE3 hash of
+//! the original title executable, the build table the layer itself uses
+//! (`larp_game::identify`), and the files the layer reads from the dump.
+//! The runtime's layout, configuration and toolchain are `larp doctor`'s
+//! contract; both may look at the same game files, but they answer different
+//! questions. Build support is always asked of `larp_game::identify`, never
+//! answered from a table copied here.
 
 use std::fmt::Write as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use walkdir::WalkDir;
 
-/// The title executable the layer reads.
+use larp_game::KnownBuild;
+
+/// The title executable the layer hashes.
 pub const EXE_NAME: &str = "game_scarlett_master.exe";
+/// The platform texture-table directory a complete dump carries beside the exe.
+pub const TTDB_DIR: &str = r"data\ttdb";
+/// The graphics texture database a complete dump carries.
+pub const TTDB_GRAPHICS: &str = r"data\ttdb\graphics\ttdb_graphics.ttpf";
+/// Its size in a complete dump.
+pub const TTDB_GRAPHICS_BYTES: u64 = 34_411_776;
+/// `.ttpf` tables under [`TTDB_DIR`] in the supported dump.
+///
+/// The missing-directory report that prompted this check saw the 46
+/// `platform:/ttdb/*.ttpf` tables fail to mount; the available supported
+/// dump (build `b99f876b...`) has exactly 46. More (mods) is fine; fewer means
+/// part of the table set is missing.
+pub const TTDB_EXPECTED_TTPF: usize = 46;
 /// The package's nested archive directory, beside `data`.
 pub const PACK_DIR: &str = "pack";
 /// The package manifest (Windows keeps its name's case).
 pub const MANIFEST: &str = "MicrosoftGame.config";
+
+/// Top-level archives whose absence is a known startup failure.
+pub const REQUIRED_RPFS: &[&str] = &["appdata0.rpf", "common.rpf", "levels.rpf"];
+
+/// Further top-level archives a full dump has.
+pub const COMMON_RPFS: &[&str] = &[
+    "anim.rpf",
+    "audio.rpf",
+    "data.rpf",
+    "movies.rpf",
+    "navmeshes.rpf",
+    "packs.rpf",
+    "script.rpf",
+    "shaders.rpf",
+    "textures.rpf",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -195,9 +229,15 @@ pub struct Facts {
     pub game_dir: PathBuf,
     pub is_dir: bool,
     pub exe: Option<u64>,
+    pub hash: Option<String>,
+    pub hash_error: Option<String>,
+    pub ttdb: Option<u64>,
+    pub ttdb_dir: bool,
+    pub ttdb_ttpf: usize,
     pub manifest: bool,
     pub rpfs: Vec<String>,
     pub pack_rpfs: Option<usize>,
+    pub inside_repo: bool,
 }
 
 /// Reads the game folder; never writes to it.
@@ -212,6 +252,20 @@ pub fn collect(game_dir: &Path) -> Facts {
     }
     let exe = game_dir.join(EXE_NAME);
     facts.exe = file_len(&exe);
+    if facts.exe.is_some() {
+        match hash_file(&exe) {
+            Ok(hash) => facts.hash = Some(hash),
+            Err(error) => facts.hash_error = Some(error.to_string()),
+        }
+    }
+    facts.ttdb = file_len(&game_dir.join(TTDB_GRAPHICS));
+    let ttdb_dir = game_dir.join(TTDB_DIR);
+    facts.ttdb_dir = ttdb_dir.is_dir();
+    facts.ttdb_ttpf = if facts.ttdb_dir {
+        count_children(&ttdb_dir, "ttpf")
+    } else {
+        0
+    };
     let pack_dir = game_dir.join(PACK_DIR);
     facts.pack_rpfs = pack_dir.is_dir().then(|| count_files(&pack_dir, "rpf"));
     facts.manifest = game_dir.join(MANIFEST).is_file();
@@ -229,11 +283,16 @@ pub fn collect(game_dir: &Path) -> Facts {
         }
     }
     facts.rpfs.sort_by_key(|name| name.to_ascii_lowercase());
+    facts.inside_repo = larp_core::ensure_outside_repo(game_dir).is_err();
     facts
 }
 
 /// Judges the gathered facts. Warnings alone exit 0 unless `strict`.
-pub fn evaluate(facts: &Facts, strict: bool) -> Report {
+pub fn evaluate(
+    facts: &Facts,
+    strict: bool,
+    identify: impl Fn(&str) -> Option<&'static KnownBuild>,
+) -> Report {
     if !facts.is_dir {
         let detail = format!(
             "{} does not exist or is not a folder",
@@ -269,6 +328,87 @@ pub fn evaluate(facts: &Facts, strict: bool) -> Report {
         )),
     }
 
+    let mut build = None;
+    if let Some(hash) = &facts.hash {
+        match identify(hash) {
+            Some(known) => {
+                build = Some(known.label);
+                checks.push(Check::pass(
+                    "build",
+                    format!("recognized build: {} (blake3 {hash})", known.label),
+                ));
+            }
+            None => checks.push(Check::fail(
+                "build",
+                format!("unsupported build (blake3 {hash})"),
+                "Use the supported Xbox Series master dump; no hooks exist for other builds.",
+            )),
+        }
+    } else if let Some(error) = &facts.hash_error {
+        checks.push(Check::fail(
+            "build",
+            format!("cannot hash {EXE_NAME}: {error}"),
+            "Re-copy game_scarlett_master.exe; it cannot be read.",
+        ));
+    } else {
+        checks.push(Check::fail(
+            "build",
+            format!("not checked: {EXE_NAME} is missing"),
+            "Put game_scarlett_master.exe at the top of the game folder.",
+        ));
+    }
+
+    match facts.ttdb {
+        Some(bytes) if bytes == TTDB_GRAPHICS_BYTES => checks.push(Check::pass(
+            "ttdb-graphics",
+            format!("{TTDB_GRAPHICS} ({bytes} bytes)"),
+        )),
+        Some(bytes) => checks.push(Check::warn(
+            "ttdb-graphics",
+            format!("{TTDB_GRAPHICS} is {bytes} bytes; expected {TTDB_GRAPHICS_BYTES}"),
+            "Replace it with the complete file from the game package; a short dump crashes on world entry.",
+        )),
+        None => checks.push(Check::fail(
+            "ttdb-graphics",
+            format!("{TTDB_GRAPHICS} is missing"),
+            "Restore it from a complete dump (34,411,776 bytes); incomplete dumps often omit the graphics subfolder.",
+        )),
+    }
+
+    if !facts.ttdb_dir {
+        checks.push(Check::fail(
+            "ttdb-tables",
+            format!("{TTDB_DIR} is missing"),
+            format!(
+                "Restore {TTDB_DIR} from a complete dump; {} platform:/ttdb tables fail to mount silently without it and the loading screen stalls.",
+                TTDB_EXPECTED_TTPF
+            ),
+        ));
+    } else if facts.ttdb_ttpf == 0 {
+        checks.push(Check::fail(
+            "ttdb-tables",
+            format!("{TTDB_DIR} has no .ttpf tables"),
+            format!(
+                "Restore the {} .ttpf tables from a complete dump; their absence silently leaves the handle registry incomplete.",
+                TTDB_EXPECTED_TTPF
+            ),
+        ));
+    } else if facts.ttdb_ttpf < TTDB_EXPECTED_TTPF {
+        checks.push(Check::warn(
+            "ttdb-tables",
+            format!(
+                "{TTDB_DIR} has {} .ttpf table(s); the supported dump has {TTDB_EXPECTED_TTPF}",
+                facts.ttdb_ttpf
+            ),
+            "Restore the missing .ttpf tables from a complete dump; fewer than the full set silently leaves the handle registry incomplete.",
+        ));
+    } else {
+        checks.push(Check::pass(
+            "ttdb-tables",
+            format!("{TTDB_DIR} ({} .ttpf tables)", facts.ttdb_ttpf),
+        ));
+    }
+
     if facts.manifest {
         checks.push(Check::pass("manifest", MANIFEST));
     } else {
@@ -292,6 +432,38 @@ pub fn evaluate(facts: &Facts, strict: bool) -> Report {
         ));
     }
 
+    let missing_required: Vec<&str> = REQUIRED_RPFS
+        .iter()
+        .copied()
+        .filter(|name| !has_rpf(&facts.rpfs, name))
+        .collect();
+    let missing_common: Vec<&str> = COMMON_RPFS
+        .iter()
+        .copied()
+        .filter(|name| !has_rpf(&facts.rpfs, name))
+        .collect();
+    if !missing_required.is_empty() {
+        checks.push(Check::fail(
+            "rpf-common",
+            format!("missing {}", missing_required.join(", ")),
+            "Restore the missing archive(s) from a complete dump; keep them beside game_scarlett_master.exe.",
+        ));
+    } else if !missing_common.is_empty() {
+        checks.push(Check::warn(
+            "rpf-common",
+            format!("missing common archive(s): {}", missing_common.join(", ")),
+            "Restore them from a complete dump if that content fails to load.",
+        ));
+    } else {
+        checks.push(Check::pass(
+            "rpf-common",
+            format!(
+                "all {} common archives present",
+                REQUIRED_RPFS.len() + COMMON_RPFS.len()
+            ),
+        ));
+    }
+
     match facts.pack_rpfs {
         Some(count) if count > 0 => checks.push(Check::pass(
             "pack",
@@ -309,7 +481,23 @@ pub fn evaluate(facts: &Facts, strict: bool) -> Report {
         )),
     }
 
-    Report::finish(Some(facts.game_dir.clone()), None, None, checks, strict)
+    if facts.inside_repo {
+        checks.push(Check::warn(
+            "location",
+            "the game folder is inside a larp source tree (a .larp-root ancestor)",
+            "Move the dump outside the larp source tree; it is input the layer reads, never part of the repository.",
+        ));
+    } else {
+        checks.push(Check::pass("location", "outside the larp source tree"));
+    }
+
+    Report::finish(
+        Some(facts.game_dir.clone()),
+        facts.hash.clone(),
+        build,
+        checks,
+        strict,
+    )
 }
 
 /// Runs the command, prints the report and returns the exit status.
@@ -336,7 +524,7 @@ pub fn run(game_dir: Option<PathBuf>, json: bool, strict: bool) -> Result<u8> {
         },
     };
     let facts = collect(&game_dir);
-    let report = evaluate(&facts, strict);
+    let report = evaluate(&facts, strict, larp_game::identify);
     print_report(&report, json);
     Ok(report.exit_status)
 }
@@ -356,6 +544,26 @@ fn file_len(path: &Path) -> Option<u64> {
         .map(|meta| meta.len())
 }
 
+/// Files with `extension` directly in `dir`, following a directory link to
+/// it. Used for the platform tables: `data\ttdb\graphics\ttdb_graphics.ttpf`
+/// is checked separately and must not make a missing platform table look
+/// complete.
+fn count_children(dir: &Path, extension: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case(extension))
+        })
+        .count()
+}
+
 /// Files with `extension` below `dir`, following directory links (a symlink
 /// farm is a supported way to assemble a dump).
 fn count_files(dir: &Path, extension: &str) -> usize {
@@ -373,10 +581,32 @@ fn count_files(dir: &Path, extension: &str) -> usize {
         .count()
 }
 
+/// BLAKE3 of the file's bytes, as `larp_loader::prepare` computes it.
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn has_rpf(rpfs: &[String], name: &str) -> bool {
+    rpfs.iter().any(|rpf| rpf.eq_ignore_ascii_case(name))
+}
+
 fn label(id: &str) -> &str {
     match id {
         "game-dir" => "game folder",
+        "ttdb-graphics" => "ttdb graphics",
+        "ttdb-tables" => "ttdb tables",
         "rpf-archives" => "rpf archives",
+        "rpf-common" => "rpf common",
         other => other,
     }
 }
@@ -424,6 +654,14 @@ mod tests {
 
     use super::*;
 
+    fn supported(_hash: &str) -> Option<&'static KnownBuild> {
+        Some(&larp_game::KNOWN_BUILDS[0])
+    }
+
+    fn unknown(_hash: &str) -> Option<&'static KnownBuild> {
+        None
+    }
+
     /// A fresh folder under the system temporary folder.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-verify-{name}-{}", std::process::id()));
@@ -439,16 +677,39 @@ mod tests {
         std::fs::write(path, b"").expect("the scratch file");
     }
 
-    /// Names are the completeness check's business, not the layout check's.
-    const SAMPLE_RPFS: [&str; 3] = ["appdata0.rpf", "common.rpf", "levels.rpf"];
+    fn ttdb_dir_path(dir: &Path) -> PathBuf {
+        dir.join("data").join("ttdb")
+    }
 
-    /// A complete-looking dump layout, with a fake (small) executable.
+    fn ttdb_path(dir: &Path) -> PathBuf {
+        ttdb_dir_path(dir)
+            .join("graphics")
+            .join("ttdb_graphics.ttpf")
+    }
+
+    /// A complete-looking dump, with a fake (small) executable.
     fn fake_dump(name: &str) -> PathBuf {
         let dir = scratch(name);
         std::fs::write(dir.join(EXE_NAME), b"not the real title").expect("the fake executable");
-        touch(&dir.join(PACK_DIR).join("core_restofworld.rpf"));
+        let ttdb = ttdb_path(&dir);
+        std::fs::create_dir_all(ttdb.parent().expect("the ttdb folder")).expect("the ttdb folder");
+        std::fs::File::create(&ttdb)
+            .expect("the ttdb file")
+            .set_len(TTDB_GRAPHICS_BYTES)
+            .expect("the ttdb size");
+        // The graphics table plus the full set of platform tables, which are
+        // counted on their own (the graphics file is not one of the 46).
+        let ttdb_dir = ttdb_dir_path(&dir);
+        for index in 1..=TTDB_EXPECTED_TTPF {
+            touch(&ttdb_dir.join(format!("table_{index}.ttpf")));
+        }
+        touch(
+            &dir.join(PACK_DIR)
+                .join("core_restofworld")
+                .join("core_restofworld.rpf"),
+        );
         touch(&dir.join(MANIFEST));
-        for name in SAMPLE_RPFS {
+        for name in REQUIRED_RPFS.iter().chain(COMMON_RPFS) {
             touch(&dir.join(name));
         }
         dir
@@ -468,15 +729,34 @@ mod tests {
         let dir = fake_dump(name);
         change(&dir);
         let facts = collect(&dir);
-        (evaluate(&facts, false), evaluate(&facts, true), dir)
+        (
+            evaluate(&facts, false, supported),
+            evaluate(&facts, true, supported),
+            dir,
+        )
     }
 
     #[test]
-    fn a_complete_dump_passes() {
+    fn the_streamed_hash_is_blake3_of_the_executable() {
+        let dir = scratch("hash");
+        let bytes = b"the layer hashes the original bytes";
+        std::fs::write(dir.join(EXE_NAME), bytes).expect("the fake executable");
+        let facts = collect(&dir);
+        assert_eq!(
+            facts.hash.as_deref(),
+            Some(blake3::hash(bytes).to_hex().as_str())
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_complete_supported_dump_passes() {
         let dir = fake_dump("complete");
-        let report = evaluate(&collect(&dir), false);
+        let report = evaluate(&collect(&dir), false, supported);
         assert_eq!(report.exit_status, 0, "{report:?}");
-        assert_eq!(report.checks.len(), 5, "{report:?}");
+        assert_eq!(report.supported, Some(true));
+        assert_eq!(report.build, Some(larp_game::KNOWN_BUILDS[0].label));
+        assert_eq!(report.checks.len(), 10, "{report:?}");
         assert_eq!(report.summary.warn, 0, "{report:?}");
         assert!(
             report
@@ -488,26 +768,105 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_ttdb_size_warns_and_strict_fails() {
+        let dir = fake_dump("short-ttdb");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(ttdb_path(&dir))
+            .expect("the ttdb file")
+            .set_len(TTDB_GRAPHICS_BYTES - 1)
+            .expect("the short ttdb size");
+        let facts = collect(&dir);
+        let report = evaluate(&facts, false, supported);
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(status(&report, "ttdb-graphics"), Status::Warn);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.id == "ttdb-graphics" && check.fix.is_some())
+        );
+        assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_ttdb_file_fails_even_without_strict() {
+        let dir = fake_dump("no-ttdb");
+        std::fs::remove_file(ttdb_path(&dir)).expect("removing the ttdb file");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(report.exit_status, 1, "{report:?}");
+        assert_eq!(status(&report, "ttdb-graphics"), Status::Fail);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_missing_executable_fails() {
         let (report, _, dir) = judged("no-exe", |dir| {
             std::fs::remove_file(dir.join(EXE_NAME)).expect("removing the executable");
         });
         assert_eq!(report.exit_status, 1, "{report:?}");
         assert_eq!(status(&report, "executable"), Status::Fail);
+        assert_eq!(status(&report, "build"), Status::Fail);
         assert_eq!(report.hash, None);
         assert_eq!(report.supported, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
+    fn an_unknown_hash_is_an_unsupported_build() {
+        let dir = fake_dump("unknown-build");
+        let report = evaluate(&collect(&dir), false, unknown);
+        assert_eq!(report.exit_status, 1, "{report:?}");
+        assert_eq!(status(&report, "build"), Status::Fail);
+        assert!(report.hash.as_deref().is_some_and(|hash| !hash.is_empty()));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "build" && check.detail.contains("unsupported build") })
+        );
+        assert_eq!(report.supported, Some(false));
+        assert_eq!(report.build, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_required_archive_fails() {
+        let (report, _, dir) = judged("no-appdata", |dir| {
+            std::fs::remove_file(dir.join("appdata0.rpf")).expect("removing appdata0.rpf");
+        });
+        assert_eq!(report.exit_status, 1, "{report:?}");
+        assert_eq!(status(&report, "rpf-common"), Status::Fail);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "rpf-common" && check.detail.contains("appdata0.rpf") })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn no_archives_at_all_fails() {
         let (report, _, dir) = judged("no-rpf", |dir| {
-            for name in SAMPLE_RPFS {
+            for name in REQUIRED_RPFS.iter().chain(COMMON_RPFS) {
                 std::fs::remove_file(dir.join(name)).expect("removing an archive");
             }
         });
         assert_eq!(report.exit_status, 1, "{report:?}");
         assert_eq!(status(&report, "rpf-archives"), Status::Fail);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_missing_common_archive_only_warns_until_strict() {
+        let (report, strict, dir) = judged("no-navmeshes", |dir| {
+            std::fs::remove_file(dir.join("navmeshes.rpf")).expect("removing navmeshes.rpf");
+        });
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(status(&report, "rpf-common"), Status::Warn);
+        assert_eq!(strict.exit_status, 1, "{strict:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -531,6 +890,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_missing_ttdb_directory_fails_without_strict() {
+        let dir = fake_dump("no-ttdb-dir");
+        std::fs::remove_dir_all(ttdb_dir_path(&dir)).expect("removing the ttdb directory");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(report.exit_status, 1, "{report:?}");
+        assert_eq!(status(&report, "ttdb-tables"), Status::Fail);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "ttdb-tables" && check.detail.contains("is missing") })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_empty_ttdb_directory_fails_without_strict() {
+        let dir = fake_dump("empty-ttdb-dir");
+        std::fs::remove_dir_all(ttdb_dir_path(&dir)).expect("removing the ttdb directory");
+        std::fs::create_dir_all(ttdb_dir_path(&dir)).expect("recreating the empty ttdb directory");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(report.exit_status, 1, "{report:?}");
+        assert_eq!(status(&report, "ttdb-tables"), Status::Fail);
+        assert!(report.checks.iter().any(|check| {
+            check.id == "ttdb-tables" && check.detail.contains("no .ttpf tables")
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fewer_ttdb_tables_than_the_supported_dump_warn_until_strict() {
+        let dir = fake_dump("few-ttdb-tables");
+        for index in 10..TTDB_EXPECTED_TTPF {
+            std::fs::remove_file(ttdb_dir_path(&dir).join(format!("table_{index}.ttpf")))
+                .expect("removing a ttdb table");
+        }
+        let facts = collect(&dir);
+        let report = evaluate(&facts, false, supported);
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(report.summary.warn, 1, "{report:?}");
+        assert_eq!(status(&report, "ttdb-tables"), Status::Warn);
+        assert!(
+            report.checks.iter().any(|check| {
+                check.id == "ttdb-tables" && check.detail.contains("has 10 .ttpf table(s)")
+            }),
+            "{report:?}"
+        );
+        assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_graphics_table_is_not_counted_as_one_of_the_platform_tables() {
+        let dir = fake_dump("graphics-not-a-platform-table");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(status(&report, "ttdb-tables"), Status::Pass, "{report:?}");
+        // One platform table short, graphics file still present: 46 files
+        // below data\ttdb, but only 45 platform tables.
+        std::fs::remove_file(ttdb_dir_path(&dir).join("table_46.ttpf"))
+            .expect("removing one platform table");
+        let report = evaluate(&collect(&dir), false, supported);
+        assert_eq!(status(&report, "ttdb-tables"), Status::Warn, "{report:?}");
+        assert!(
+            report.checks.iter().any(|check| {
+                check.id == "ttdb-tables" && check.detail.contains("has 45 .ttpf table(s)")
+            }),
+            "{report:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_dump_inside_a_source_tree_warns_until_strict() {
+        let dir = fake_dump("inside-repo");
+        let mut facts = collect(&dir);
+        facts.inside_repo = true;
+        let report = evaluate(&facts, false, supported);
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(status(&report, "location"), Status::Warn);
+        assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The JSON object and the exit status are one value: one warning is `0`
     /// normally and `1` with `--strict`, in both places. The process-level
     /// half is `tests/verify_cli.rs`.
@@ -539,6 +982,7 @@ mod tests {
         let (report, strict, dir) = judged("json-parity", |dir| {
             std::fs::remove_file(dir.join(MANIFEST)).expect("removing the manifest");
         });
+        assert_eq!(report.supported, Some(true), "{report:?}");
         assert_eq!((report.summary.warn, report.summary.fail), (1, 0), "{report:?}");
         for (report, expected) in [(report, 0_u8), (strict, 1_u8)] {
             assert_eq!(report.exit_status, expected, "{report:?}");
@@ -556,7 +1000,7 @@ mod tests {
         let missing =
             std::env::temp_dir().join(format!("larp-verify-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
-        let report = evaluate(&collect(&missing), false);
+        let report = evaluate(&collect(&missing), false, supported);
         assert_eq!(report.exit_status, 1, "{report:?}");
         assert_eq!(report.checks.len(), 1);
         assert_eq!(status(&report, "game-dir"), Status::Fail);
@@ -567,22 +1011,26 @@ mod tests {
         let dir = fake_dump("json");
         let mut facts = collect(&dir);
         facts.game_dir = PathBuf::from("D:\\dump \"one\"\nline");
-        let text = evaluate(&facts, true).to_json();
+        let text = evaluate(&facts, true, supported).to_json();
         assert!(
             text.starts_with("{\n  \"game_dir\": \"D:\\\\dump \\\"one\\\"\\nline\",\n"),
             "{text}"
         );
-        assert!(text.contains("  \"hash\": null,\n"), "{text}");
-        assert!(text.contains("  \"build\": null,\n"), "{text}");
-        assert!(text.contains("  \"supported\": null,\n"), "{text}");
+        assert!(text.contains("  \"hash\": \""), "{text}");
+        assert!(
+            text.contains("  \"build\": \"Xbox Series master\",\n"),
+            "{text}"
+        );
+        assert!(text.contains("  \"supported\": true,\n"), "{text}");
         assert!(
             text.contains("  \"checks\": [\n    {\"id\": \"game-dir\""),
             "{text}"
         );
         assert!(text.contains("\"fix\": null"), "{text}");
+        assert!(text.contains("\"id\": \"ttdb-tables\""), "{text}");
         assert!(text.contains("\"id\": \"pack\""), "{text}");
         assert!(
-            text.contains("  \"summary\": {\"pass\": 5, \"warn\": 0, \"fail\": 0},\n"),
+            text.contains("  \"summary\": {\"pass\": 10, \"warn\": 0, \"fail\": 0},\n"),
             "{text}"
         );
         assert!(text.contains("  \"exit_status\": 0\n}"), "{text}");
@@ -598,7 +1046,7 @@ mod tests {
         let missing = std::env::temp_dir()
             .join(format!("larp-verify-json-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
-        let text = evaluate(&collect(&missing), false).to_json();
+        let text = evaluate(&collect(&missing), false, supported).to_json();
         assert!(text.contains("\"hash\": null"), "{text}");
         assert!(text.contains("\"build\": null"), "{text}");
         assert!(text.contains("\"supported\": null"), "{text}");

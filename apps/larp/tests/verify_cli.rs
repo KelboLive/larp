@@ -1,11 +1,15 @@
 //! Process-level parity for `larp verify --json --strict`.
 //!
-//! Set `LARP_TEST_GAME_DIR` to a complete dump to run these checks; without
-//! it the test skips (no game files live in the repository). The fixture
-//! hard-links the dump's executable and `.rpf` archives (no copies) and
-//! leaves out `MicrosoftGame.config`, so it has exactly one warning. A hard
-//! link cannot cross volumes, so when the system temporary folder is on
-//! another volume the fixture is made beside the dump.
+//! The supported build is identified by the BLAKE3 hash of the real title
+//! executable, so a supported-dump fixture needs the real file. Set
+//! `LARP_TEST_GAME_DIR` to a complete supported dump to run these checks;
+//! without it the test skips (no game files live in the repository).
+//!
+//! The fixture hard-links the dump's executable, graphics database and
+//! `.rpf` archives (no copies) and leaves out `MicrosoftGame.config`, so it
+//! has exactly one warning. A hard link cannot cross volumes, so when the
+//! system temporary folder is on another volume the fixture is made beside
+//! the dump and removed afterwards.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,28 +25,48 @@ fn strict_json_exit_status_matches_the_process_exit_code() {
         return;
     };
     let exe = env!("CARGO_BIN_EXE_larp");
-    for (strict, expected) in [(false, 0), (true, 1)] {
-        let run = run(exe, &fixture.dir, strict);
-        assert_eq!(
-            run.code,
-            Some(expected),
-            "strict={strict}\nstdout:\n{}\nstderr:\n{}",
-            run.stdout,
-            run.stderr
-        );
-        assert!(
-            run.stdout
-                .contains("\"summary\": {\"pass\": 4, \"warn\": 1, \"fail\": 0}"),
-            "expected exactly the one manifest warning:\n{}",
-            run.stdout
-        );
-        assert!(
-            run.stdout
-                .contains(&format!("\"exit_status\": {expected}")),
-            "JSON exit_status should match the process exit:\n{}",
-            run.stdout
-        );
-    }
+
+    let strict = run(exe, &fixture.dir, true);
+    assert_eq!(
+        strict.code,
+        Some(1),
+        "strict process exit\nstdout:\n{}\nstderr:\n{}",
+        strict.stdout,
+        strict.stderr
+    );
+    assert!(
+        strict
+            .stdout
+            .contains("\"summary\": {\"pass\": 9, \"warn\": 1, \"fail\": 0}"),
+        "strict JSON should show exactly one warning:\n{}",
+        strict.stdout
+    );
+    assert!(
+        strict.stdout.contains("\"exit_status\": 1"),
+        "strict JSON exit_status should match the process exit:\n{}",
+        strict.stdout
+    );
+
+    let relaxed = run(exe, &fixture.dir, false);
+    assert_eq!(
+        relaxed.code,
+        Some(0),
+        "non-strict process exit\nstdout:\n{}\nstderr:\n{}",
+        relaxed.stdout,
+        relaxed.stderr
+    );
+    assert!(
+        relaxed
+            .stdout
+            .contains("\"summary\": {\"pass\": 9, \"warn\": 1, \"fail\": 0}"),
+        "non-strict JSON should still show the one warning:\n{}",
+        relaxed.stdout
+    );
+    assert!(
+        relaxed.stdout.contains("\"exit_status\": 0"),
+        "non-strict JSON exit_status should match the process exit:\n{}",
+        relaxed.stdout
+    );
 }
 
 struct Run {
@@ -76,9 +100,12 @@ fn supported_dump() -> Option<PathBuf> {
         return None;
     }
     let report = run(env!("CARGO_BIN_EXE_larp"), &dir, false);
-    if !report.stdout.contains("\"warn\": 0") || !report.stdout.contains("\"fail\": 0") {
+    if !report.stdout.contains("\"supported\": true")
+        || !report.stdout.contains("\"warn\": 0")
+        || !report.stdout.contains("\"fail\": 0")
+    {
         eprintln!(
-            "skipping verify_cli: {} is not a complete dump:\n{}",
+            "skipping verify_cli: {} is not a complete, supported dump:\n{}",
             dir.display(),
             report.stdout
         );
@@ -105,10 +132,11 @@ fn fixture_with_one_warning(dump: &Path) -> Option<Fixture> {
     let fixture = Fixture { dir };
 
     link(&dump.join(EXE), &fixture.dir.join(EXE))?;
-    // The layout check counts `pack/*.rpf`; one empty archive is enough.
-    let pack = fixture.dir.join("pack");
-    std::fs::create_dir_all(&pack).ok()?;
-    std::fs::write(pack.join("core_restofworld.rpf"), b"").ok()?;
+    link_tree(
+        &dump.join("data").join("ttdb"),
+        &fixture.dir.join("data").join("ttdb"),
+    )?;
+    link_tree(&dump.join("pack"), &fixture.dir.join("pack"))?;
 
     for entry in std::fs::read_dir(dump).ok()?.flatten() {
         let path = entry.path();
@@ -126,12 +154,27 @@ fn fixture_with_one_warning(dump: &Path) -> Option<Fixture> {
     Some(fixture)
 }
 
+/// Hard-links every file below `from` into the same relative place under
+/// `to`, so a whole `data\ttdb` or `pack` tree is present without copying.
+fn link_tree(from: &Path, to: &Path) -> Option<()> {
+    std::fs::create_dir_all(to).ok()?;
+    for entry in std::fs::read_dir(from).ok()?.flatten() {
+        let path = entry.path();
+        let target = to.join(path.file_name()?);
+        if path.is_dir() {
+            link_tree(&path, &target)?;
+        } else if path.is_file() {
+            link(&path, &target)?;
+        }
+    }
+    Some(())
+}
+
 /// A folder the fixture can be hard-linked into: the temporary folder when
 /// it is on the dump's volume, else beside the dump (removed afterwards).
 fn scratch_base(dump: &Path) -> Option<PathBuf> {
     let temp = std::env::temp_dir();
-    let root = |path: &Path| path.ancestors().last().map(Path::to_path_buf);
-    if root(&temp) == root(dump) {
+    if root_of(&temp) == root_of(dump) {
         return Some(temp);
     }
     let parent = dump.parent().filter(|parent| parent.is_dir())?;
@@ -140,6 +183,10 @@ fn scratch_base(dump: &Path) -> Option<PathBuf> {
         parent.display()
     );
     Some(parent.to_path_buf())
+}
+
+fn root_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors().last().map(Path::to_path_buf)
 }
 
 fn link(from: &Path, to: &Path) -> Option<()> {
