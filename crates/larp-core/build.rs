@@ -1,22 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-/// Collects the numeric `{n}` placeholders substituted by the runtime formatter.
-fn placeholders(text: &str) -> BTreeSet<&str> {
-    let mut found = BTreeSet::new();
-    let mut rest = text;
-    while let Some((_, after_open)) = rest.split_once('{') {
-        let Some((token, after_close)) = after_open.split_once('}') else {
-            break;
-        };
-        if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()) {
-            found.insert(token);
-        }
-        rest = after_close;
-    }
-    found
-}
+// The build script and the runtime catalog test use the same parser, so escaped
+// braces and duplicate placeholder counts cannot drift between them.
+include!("src/placeholders.rs");
 
 struct Locale {
     tag: String,
@@ -287,8 +274,8 @@ fn main() {
             );
             if i != english {
                 assert_eq!(
-                    placeholders(text),
-                    placeholders(&locales[english].messages[key]),
+                    counts(text),
+                    counts(&locales[english].messages[key]),
                     "{}: message key {key:?} has different {{n}} placeholders than English",
                     path.display(),
                 );

@@ -204,7 +204,7 @@ pub fn display_width(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use crate::placeholders::counts;
 
     #[test]
     fn tags_normalise_separators_encodings_aliases_and_subtags() {
@@ -266,39 +266,6 @@ mod tests {
         assert_eq!(display_width("繁體中文"), 8);
     }
 
-    fn placeholders(text: &str) -> BTreeSet<&str> {
-        let mut set = BTreeSet::new();
-        let mut rest = text;
-        while let Some((_, after_open)) = rest.split_once('{') {
-            // `{{` is a literal `{`, not the start of a placeholder.
-            if let Some(after_escape) = after_open.strip_prefix('{') {
-                rest = after_escape;
-                continue;
-            }
-            let Some((token, after_close)) = after_open.split_once('}') else {
-                break;
-            };
-            // `{}` is literal text in this formatter, not a placeholder.
-            if !token.is_empty() {
-                set.insert(token);
-            }
-            rest = after_close;
-        }
-        set
-    }
-
-    #[test]
-    fn placeholders_skip_escaped_braces_and_keep_adjacent_tokens() {
-        assert!(placeholders("{{0}}").is_empty());
-        assert_eq!(placeholders("{{{0}}}").into_iter().collect::<Vec<_>>(), ["0"]);
-        assert_eq!(placeholders("{0}{1}").into_iter().collect::<Vec<_>>(), ["0", "1"]);
-        assert_eq!(
-            placeholders("{0} {{1}} {2}").into_iter().collect::<Vec<_>>(),
-            ["0", "2"]
-        );
-        assert!(placeholders("{}").is_empty());
-    }
-
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
@@ -334,8 +301,8 @@ mod tests {
                     .message(key)
                     .unwrap_or_else(|| panic!("{}: key {key:?} missing in English", locale.tag));
                 assert_eq!(
-                    placeholders(translated),
-                    placeholders(base),
+                    counts(translated),
+                    counts(base),
                     "{}: placeholder mismatch on {key:?}",
                     locale.tag
                 );
