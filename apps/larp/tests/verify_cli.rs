@@ -1,6 +1,6 @@
 //! Process-level parity for `larp verify --json --strict`.
 //!
-//! Set `LARP_TEST_GAME_DIR` to a supported dump to run these checks; without
+//! Set `LARP_TEST_GAME_DIR` to a complete dump to run these checks; without
 //! it the test skips (no game files live in the repository). The fixture
 //! hard-links the dump's executable and `.rpf` archives (no copies) and
 //! leaves out `MicrosoftGame.config`, so it has exactly one warning. A hard
@@ -67,7 +67,7 @@ fn run(exe: &str, game_dir: &Path, strict: bool) -> Run {
 
 fn supported_dump() -> Option<PathBuf> {
     let Some(dir) = std::env::var_os("LARP_TEST_GAME_DIR") else {
-        eprintln!("skipping verify_cli: set LARP_TEST_GAME_DIR to a supported dump");
+        eprintln!("skipping verify_cli: set LARP_TEST_GAME_DIR to a complete dump");
         return None;
     };
     let dir = std::path::absolute(PathBuf::from(dir)).ok()?;

@@ -85,7 +85,10 @@ pub struct Report {
     pub game_dir: Option<PathBuf>,
     pub hash: Option<String>,
     pub build: Option<&'static str>,
-    pub supported: bool,
+    /// `Some(true/false)` once the executable was hashed and the build table
+    /// was asked; `None` when the build was not checked (the layout-only
+    /// pass), so "unknown" is not reported as "unsupported".
+    pub supported: Option<bool>,
     pub checks: Vec<Check>,
     pub summary: Summary,
     pub exit_status: u8,
@@ -108,11 +111,13 @@ impl Report {
             }
         }
         let exit_status = u8::from(summary.fail > 0 || (strict && summary.warn > 0));
+        // "Unknown" when no hash was taken, not "unsupported".
+        let supported = hash.as_ref().map(|_| build.is_some());
         Self {
             game_dir,
             hash,
             build,
-            supported: build.is_some(),
+            supported,
             checks,
             summary,
             exit_status,
@@ -127,7 +132,11 @@ impl Report {
         let _ = writeln!(out, "  \"game_dir\": {},", json_opt(path));
         let _ = writeln!(out, "  \"hash\": {},", json_opt(self.hash.as_deref()));
         let _ = writeln!(out, "  \"build\": {},", json_opt(self.build));
-        let _ = writeln!(out, "  \"supported\": {},", self.supported);
+        let _ = writeln!(
+            out,
+            "  \"supported\": {},",
+            json_opt_bool(self.supported)
+        );
         out.push_str("  \"checks\": [\n");
         for (i, check) in self.checks.iter().enumerate() {
             let _ = write!(
@@ -377,6 +386,15 @@ fn json_opt(value: Option<&str>) -> String {
     value.map_or_else(|| "null".to_owned(), json_string)
 }
 
+/// `true`/`false`, or `null` when the build was not checked.
+fn json_opt_bool(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    }
+}
+
 /// A JSON string literal, escaped without pulling in a serialiser.
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -477,7 +495,7 @@ mod tests {
         assert_eq!(report.exit_status, 1, "{report:?}");
         assert_eq!(status(&report, "executable"), Status::Fail);
         assert_eq!(report.hash, None);
-        assert!(!report.supported);
+        assert_eq!(report.supported, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -556,7 +574,7 @@ mod tests {
         );
         assert!(text.contains("  \"hash\": null,\n"), "{text}");
         assert!(text.contains("  \"build\": null,\n"), "{text}");
-        assert!(text.contains("  \"supported\": false,\n"), "{text}");
+        assert!(text.contains("  \"supported\": null,\n"), "{text}");
         assert!(
             text.contains("  \"checks\": [\n    {\"id\": \"game-dir\""),
             "{text}"
@@ -583,7 +601,7 @@ mod tests {
         let text = evaluate(&collect(&missing), false).to_json();
         assert!(text.contains("\"hash\": null"), "{text}");
         assert!(text.contains("\"build\": null"), "{text}");
-        assert!(text.contains("\"supported\": false"), "{text}");
+        assert!(text.contains("\"supported\": null"), "{text}");
         assert!(text.contains("\"exit_status\": 1"), "{text}");
     }
 }
