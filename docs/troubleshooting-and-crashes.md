@@ -89,9 +89,18 @@ Look for an unhandled exception at `larp-image-b99f876b74d4a77f.dll+0x56edab` re
 
 On `v1.2.3-amd.2`, the startup message ending in `(LARP_COMPILER_GUARD=0: not)` means the guard setting is on; on later builds the guard is off unless `LARP_COMPILER_GUARD=1`, and the message ends in `(LARP_COMPILER_GUARD is on)`. It handles near-null access violations in `amdxc64.dll` while a pipeline worker is compiling. For a matching title-image read, attach the output of `bin\larp.exe zip-logs` to [tracking issue #2801](https://github.com/larpcity/larp/issues/2801) with the build commit and the point at which the crash occurred. The cause is still under investigation.
 
+### G. `larp verify` Reports "unsupported build" or an Incomplete Dump
+- **Check the dump before launching:** run `& "C:\path\to\Larp\bin\larp.exe" verify` (it uses `LARP_GAME_DIR`), or pass the folder explicitly:
+  ```powershell
+  & "C:\path\to\Larp\bin\larp.exe" verify "D:\path\to\game" --strict
+  ```
+- **`unsupported build`:** the BLAKE3 hash of `game_scarlett_master.exe` is not the supported Xbox Series master. Replace the executable/dump with a complete supported package; other builds have no hooks and are not runnable.
+- **`ttdb graphics` / `rpf` `FAIL` or `WARN`:** the line names the missing or short file and its one-line fix. Restore `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) and the top-level `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, …) from a complete dump, keeping them beside `game_scarlett_master.exe`.
+- `--json` prints the same result as one object (`build`, `hash`, `checks`, `exit_status`) for scripts; without it the report is human-readable. `--strict` makes warnings (such as a missing `MicrosoftGame.config` or an optional archive) exit `1`.
+
 ---
 
-### F. High Memory Use: Commit and the Page File
+### H. High Memory Use: Commit and the Page File
 - **Why larp's commit is so high:** Windows counts all of the graphics card's memory that larp uses in the process's commit, besides the PC memory it uses. So larp's commit is about **RAM in use + VRAM in use**: on an 8 GB card that is full, about 8 GB more than Task Manager's memory column; at 4K on a 24–32 GB card it can pass 30 GB. This is how Windows counts video memory, not a leak, and a bigger card raises it.
 - **What the log says:** in builds after v1.3.1-rc.2 the once-a-minute `memory:` line in `play.log` ends with `process commit N MB; system commit N of N MB`: larp's own commit, and the whole PC's commit against its limit (RAM + page file). When the system commit reaches the limit, allocations fail and the game can crash or stop with an out-of-memory error.
 - **Fix:** keep the page file at **System managed size** on an SSD with free space (`Win+R`, `SystemPropertiesPerformance.exe`, **Advanced > Virtual memory**), or at least **16 GB** on PCs with 16 GB of RAM, and close other memory-heavy apps.
