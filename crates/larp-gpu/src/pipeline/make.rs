@@ -1654,8 +1654,13 @@ fn finished() {
 /// Whether a startup is warming from the blobs on disk or rebuilding them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WarmKind {
-    /// At least a quarter of the pipelines were created from their blobs.
+    /// At least a quarter of all completed pipelines were created from their
+    /// blobs (or none had to be made: everything asked for was loaded).
     WarmReuse,
+    /// Nothing was made and nothing was loaded: every listed pipeline's entry
+    /// was already on disk and the manifest passed it over undescribed. A
+    /// fully warm start, though `loaded` is 0.
+    ManifestSkip,
     /// Almost nothing was loaded from a blob for this build, driver or shader
     /// set: the pipelines are being made again, as after a one-time
     /// invalidation.
@@ -1666,17 +1671,30 @@ impl WarmKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::WarmReuse => "warm reuse",
+            Self::ManifestSkip => "manifest skip",
             Self::ColdRebuild => "cold rebuild",
         }
     }
 }
 
-/// Classifies a start by `loaded` successful creations from blobs and
-/// `compiled` made without one. A cold rebuild makes nearly everything
+/// Classifies a start by `loaded` successful creations from blobs, `skipped`
+/// entries the manifest passed over because their file was already on disk,
+/// and `compiled` made without one. A cold rebuild makes nearly everything
 /// without a blob, as after a one-time blob-identity change; a warm start
 /// loads at least a quarter of all completed pipelines (`loaded + compiled`)
-/// from blobs, so `3 * loaded >= compiled`.
-fn warm_kind(loaded: u64, compiled: u64) -> WarmKind {
+/// from blobs, so `3 * loaded >= compiled`. Making nothing is warm too: a
+/// listed start whose entries were all on disk compiles nothing, and no load
+/// is needed when nothing is drawn or prefetched.
+fn warm_kind(loaded: u64, skipped: u64, compiled: u64) -> WarmKind {
+    if compiled == 0 {
+        return if loaded > 0 {
+            WarmKind::WarmReuse
+        } else if skipped > 0 {
+            WarmKind::ManifestSkip
+        } else {
+            WarmKind::ColdRebuild
+        };
+    }
     if loaded > 0 && loaded.saturating_mul(3) >= compiled {
         WarmKind::WarmReuse
     } else {
@@ -1701,7 +1719,7 @@ impl WarmReport {
             loaded,
             skipped,
             compiled,
-            kind: warm_kind(loaded, compiled),
+            kind: warm_kind(loaded, skipped, compiled),
         }
     }
 
@@ -2740,18 +2758,23 @@ mod tests {
 
     #[test]
     fn warm_kind_separates_reuse_from_a_cold_rebuild() {
-        assert_eq!(warm_kind(0, 88_000), WarmKind::ColdRebuild);
-        assert_eq!(warm_kind(0, 1), WarmKind::ColdRebuild);
+        // Nothing compiled and nothing loaded: either a cold rebuild with
+        // nothing done yet, or a fully manifest-warm start.
+        assert_eq!(warm_kind(0, 0, 0), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(0, 88_000, 0), WarmKind::ManifestSkip);
+        assert_eq!(warm_kind(0, 1, 0), WarmKind::ManifestSkip);
+        assert_eq!(warm_kind(5, 88_000, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(0, 0, 88_000), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(0, 2, 88_000), WarmKind::ColdRebuild);
         // A quarter of all completed pipelines (loaded + compiled) is warm;
         // one in five is not, even though it is one load per four compiles.
-        assert_eq!(warm_kind(1, 3), WarmKind::WarmReuse);
-        assert_eq!(warm_kind(1, 4), WarmKind::ColdRebuild);
-        assert_eq!(warm_kind(1, 5), WarmKind::ColdRebuild);
-        assert_eq!(warm_kind(88_000, 0), WarmKind::WarmReuse);
-        assert_eq!(warm_kind(88_000, 4_000), WarmKind::WarmReuse);
-        assert_eq!(warm_kind(0, 0), WarmKind::ColdRebuild);
-        assert_eq!(warm_kind(u64::MAX, 0), WarmKind::WarmReuse);
-        assert_eq!(warm_kind(u64::MAX, u64::MAX), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(1, 0, 3), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(1, 0, 4), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(1, 0, 5), WarmKind::ColdRebuild);
+        assert_eq!(warm_kind(88_000, 0, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(88_000, 0, 4_000), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(u64::MAX, 0, 0), WarmKind::WarmReuse);
+        assert_eq!(warm_kind(u64::MAX, u64::MAX, u64::MAX), WarmKind::WarmReuse);
     }
 
     #[test]
@@ -2765,13 +2788,13 @@ mod tests {
             "pipelines: warm start reusing 880 blobs, 20 made without (warm reuse); 1 already on disk and skipped"
         );
 
-        // Many entries on disk but no successful creation from a blob is not
-        // warm reuse: they were skipped, not loaded.
+        // Many entries on disk, nothing made and nothing loaded: the best
+        // possible warm start, not the cold rebuild this line exists to flag.
         let skipped_only = WarmReport::new(0, 88_000, 0);
-        assert_eq!(skipped_only.kind, WarmKind::ColdRebuild);
+        assert_eq!(skipped_only.kind, WarmKind::ManifestSkip);
         assert_eq!(
             skipped_only.message(),
-            "pipelines: warm start reusing 0 blobs, 0 made without (cold rebuild); 88000 already on disk and skipped"
+            "pipelines: warm start reusing 0 blobs, 0 made without (manifest skip); 88000 already on disk and skipped"
         );
 
         // No loads and many compiles is a cold rebuild.
