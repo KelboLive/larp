@@ -68,6 +68,15 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** Run `configure.cmd` first, check `Larp\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `larp.exe` directly, the equivalent runtime setting is the `LARP_GAME_DIR` environment variable.
 
+### F. `larp verify` Reports an Incomplete Dump
+- **Check the dump before launching:** run `& "C:\path\to\Larp\bin\larp.exe" verify` (it uses `LARP_GAME_DIR`), or pass the folder explicitly:
+  ```powershell
+  & "C:\path\to\Larp\bin\larp.exe" verify "D:\path\to\game" --strict
+  ```
+- **`rpf archives` / `pack` `FAIL` or `WARN`:** the line names the missing folder or archive count and its one-line fix. Keep the top-level `.rpf` archives and `pack\` beside `game_scarlett_master.exe`; restore them from a complete dump if content fails to load.
+- `--json` prints the same result as one object (`build`, `hash`, `checks`, `exit_status`) for scripts; without it the report is human-readable. `--strict` makes warnings (such as a missing `MicrosoftGame.config` or an optional archive) exit `1`.
+- **`verify` vs `doctor`:** they answer different questions. `larp verify` owns the game-build and dump-completeness contract: is this the supported `game_scarlett_master.exe` BLAKE3, with the files the layer reads? The separate `larp doctor` command owns the runtime layout/configuration/toolchain contract: is `larp.exe` packaged with its shader-replace, D3D12 runtime, DLSS/FSR and cache/data folders? Both may inspect the same game files, but a passing `verify` does not replace `doctor` (and vice versa).
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset

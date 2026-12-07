@@ -21,6 +21,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod verify;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -166,6 +167,17 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Check whether a game dump is a supported, complete build.
+    Verify {
+        /// The game folder; defaults to `LARP_GAME_DIR`.
+        game_dir: Option<PathBuf>,
+        /// Print one JSON object instead of the text report.
+        #[arg(long)]
+        json: bool,
+        /// Also exit 1 on warnings.
+        #[arg(long)]
+        strict: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -292,6 +304,19 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::Verify {
+            game_dir,
+            json,
+            strict,
+        } => {
+            let code = verify::run(game_dir, json, strict)?;
+            if code != 0 {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                std::process::exit(i32::from(code));
+            }
+            Ok(())
+        }
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -309,8 +334,25 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli, Command};
     use clap::Parser;
+
+    #[test]
+    fn verify_defaults_to_the_environment_and_takes_flags() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).expect("verify").command {
+            Command::Verify {
+                game_dir,
+                json,
+                strict,
+            } => (game_dir, json, strict),
+            _ => panic!("not verify"),
+        };
+        assert_eq!(parse(&["larp", "verify"]), (None, false, false));
+        assert_eq!(
+            parse(&["larp", "verify", "D:\\dump", "--json", "--strict"]),
+            (Some("D:\\dump".into()), true, true)
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
