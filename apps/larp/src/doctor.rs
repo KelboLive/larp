@@ -136,8 +136,10 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-/// The paths a check reads: the executable, the `bin\` holding it, and the
-/// Larp root above `bin\`.
+/// The paths a check reads: the executable, the folder holding it (`bin\` in a
+/// package, `target\<profile>\` in a source build), and the Larp root above
+/// that folder. When the executable sits at a drive root there is no parent
+/// above it, so `root` is the same folder as `bin`.
 #[derive(Debug)]
 pub(crate) struct Layout {
     pub exe: PathBuf,
@@ -178,30 +180,45 @@ fn inspect(layout: &Layout) -> Report {
 }
 
 fn check_exe_location(layout: &Layout) -> Check {
-    let in_bin = layout
-        .bin
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    if in_bin {
-        Check::pass(
+    let folder = layout.bin.file_name().and_then(|n| n.to_str());
+    if folder.is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        return Check::pass(
             "larp.exe location",
             format!(
                 "{} (Larp root: {})",
                 layout.exe.display(),
                 layout.root.display()
             ),
-        )
-    } else {
-        Check::fail(
+        );
+    }
+    // A source build under `target\<profile>\` is a supported way to run: the
+    // runtime looks for `target\shader-replace` by itself (troubleshooting 2D).
+    let source_build = folder.is_some_and(|n| {
+        n.eq_ignore_ascii_case("debug") || n.eq_ignore_ascii_case("release")
+    }) && layout
+        .bin
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("target"));
+    if source_build {
+        return Check::pass(
             "larp.exe location",
             format!(
-                "larp.exe is in {}, not in a bin\\ folder under the Larp root",
+                "{} (source build under {}; the runtime looks for target\\shader-replace)",
+                layout.exe.display(),
                 layout.bin.display()
             ),
-            "Copy larp.exe into Larp\\bin\\ beside shader-replace\\, dlss\\ and fsr\\.",
-        )
+        );
     }
+    Check::fail(
+        "larp.exe location",
+        format!(
+            "larp.exe is in {}, neither a bin\\ folder under the Larp root nor target\\<profile>\\ of a source build",
+            layout.bin.display()
+        ),
+        "Copy larp.exe into Larp\\bin\\ beside shader-replace\\, dlss\\ and fsr\\, or run the build from target\\release\\.",
+    )
 }
 
 #[cfg(test)]
@@ -224,9 +241,22 @@ mod tests {
     }
 
     #[test]
-    fn a_source_build_in_target_fails_with_a_fix() {
+    fn a_source_build_in_target_passes_as_a_source_build() {
         let root = std::env::temp_dir().join(format!("larp-doctor-slice1-src-{}", std::process::id()));
-        let layout = Layout::new(root.join("target").join("debug").join("larp.exe"));
+        for profile in ["debug", "release"] {
+            let layout = Layout::new(root.join("target").join(profile).join("larp.exe"));
+            let report = inspect(&layout);
+            let check = &report.checks[0];
+            assert_eq!(check.level, Level::Pass, "{profile}");
+            assert!(check.detail.contains("source build"), "{}", check.detail);
+            assert_eq!(report.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn an_exe_outside_both_layouts_fails_with_a_fix() {
+        let root = std::env::temp_dir().join(format!("larp-doctor-slice1-odd-{}", std::process::id()));
+        let layout = Layout::new(root.join("something").join("larp.exe"));
         let report = inspect(&layout);
         let check = &report.checks[0];
         assert_eq!(check.level, Level::Fail);
