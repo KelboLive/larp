@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod fgtools;
 mod header;
 mod heap_events;
@@ -181,6 +182,13 @@ enum Command {
         /// Write the recommended lines to `settings.ini` and the menu's file.
         #[arg(long)]
         apply: bool,
+    },
+    /// Check the packaged runtime layout (larp.exe in in\\); print
+    /// PASS/WARN/FAIL with fixes.
+    Doctor {
+        /// Print the checks as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
@@ -359,6 +367,13 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             let heap = None;
             recommend::run(exe.as_deref(), apply, heap)
+        }
+        Command::Doctor { json } => {
+            let code = doctor::run(json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

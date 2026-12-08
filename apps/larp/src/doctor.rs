@@ -1,0 +1,268 @@
+//! `larp doctor`: checks the packaged runtime layout and prints PASS/WARN/FAIL
+//! with a one-line fix. Read-only: no user file is changed.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl Level {
+    fn as_str(self) -> &'static str {
+        match self {
+            Level::Pass => "PASS",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Check {
+    pub name: &'static str,
+    pub level: Level,
+    pub detail: String,
+    pub fix: Option<String>,
+}
+
+impl Check {
+    fn pass(name: &'static str, detail: impl Into<String>) -> Self {
+        Check {
+            name,
+            level: Level::Pass,
+            detail: detail.into(),
+            fix: None,
+        }
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Check {
+            name,
+            level: Level::Fail,
+            detail: detail.into(),
+            fix: Some(fix.into()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub checks: Vec<Check>,
+}
+
+impl Report {
+    fn push(&mut self, check: Check) {
+        self.checks.push(check);
+    }
+
+    fn counts(&self) -> (usize, usize, usize) {
+        let count = |level| self.checks.iter().filter(|c| c.level == level).count();
+        (count(Level::Pass), count(Level::Warn), count(Level::Fail))
+    }
+
+    fn failed(&self) -> bool {
+        self.checks.iter().any(|c| c.level == Level::Fail)
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.failed())
+    }
+
+    pub fn print(&self) {
+        for check in &self.checks {
+            // Shareable by default: mask profile components in any path.
+            println!(
+                "{:<5} {:<26} {}",
+                check.level.as_str(),
+                check.name,
+                crate::ziplogs::sanitize_text(&check.detail)
+            );
+            if let Some(fix) = &check.fix {
+                println!("      fix: {}", crate::ziplogs::sanitize_text(fix));
+            }
+        }
+        let (pass, warn, fail) = self.counts();
+        println!();
+        println!("{pass} passed, {warn} warnings, {fail} failed");
+    }
+
+    pub fn json(&self) -> String {
+        let checks: Vec<String> = self
+            .checks
+            .iter()
+            .map(|c| {
+                let fix = c
+                    .fix
+                    .as_ref()
+                    .map_or_else(|| "null".to_owned(), |f| {
+                        format!("\"{}\"", json_escape(&crate::ziplogs::sanitize_text(f)))
+                    });
+                format!(
+                    "{{\"name\":\"{}\",\"status\":\"{}\",\"detail\":\"{}\",\"fix\":{}}}",
+                    json_escape(c.name),
+                    c.level.as_str().to_ascii_lowercase(),
+                    json_escape(&crate::ziplogs::sanitize_text(&c.detail)),
+                    fix
+                )
+            })
+            .collect();
+        let (pass, warn, fail) = self.counts();
+        format!(
+            "{{\"ok\":{},\"pass\":{pass},\"warn\":{warn},\"fail\":{fail},\"checks\":[{}]}}",
+            !self.failed(),
+            checks.join(",")
+        )
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The paths a check reads: the executable, the `bin\` holding it, and the
+/// Larp root above `bin\`.
+#[derive(Debug)]
+pub(crate) struct Layout {
+    pub exe: PathBuf,
+    pub bin: PathBuf,
+    pub root: PathBuf,
+}
+
+impl Layout {
+    fn new(exe: PathBuf) -> Self {
+        let exe = std::path::absolute(&exe).unwrap_or(exe);
+        let bin = exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let root = bin
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| bin.clone(), Path::to_path_buf);
+        Layout { exe, bin, root }
+    }
+}
+
+pub fn run(json: bool) -> Result<i32> {
+    let exe = std::env::current_exe().context("locating larp.exe")?;
+    let report = inspect(&Layout::new(exe));
+    if json {
+        println!("{}", report.json());
+    } else {
+        report.print();
+    }
+    Ok(report.exit_code())
+}
+
+fn inspect(layout: &Layout) -> Report {
+    let mut report = Report::default();
+    report.push(check_exe_location(layout));
+    report
+}
+
+fn check_exe_location(layout: &Layout) -> Check {
+    let in_bin = layout
+        .bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+    if in_bin {
+        Check::pass(
+            "larp.exe location",
+            format!(
+                "{} (Larp root: {})",
+                layout.exe.display(),
+                layout.root.display()
+            ),
+        )
+    } else {
+        Check::fail(
+            "larp.exe location",
+            format!(
+                "larp.exe is in {}, not in a bin\\ folder under the Larp root",
+                layout.bin.display()
+            ),
+            "Copy larp.exe into Larp\\bin\\ beside shader-replace\\, dlss\\ and fsr\\.",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(root: &Path) -> Layout {
+        let bin = root.join("bin");
+        Layout::new(bin.join("larp.exe"))
+    }
+
+    #[test]
+    fn a_packaged_bin_layout_passes() {
+        let root = std::env::temp_dir().join(format!("larp-doctor-slice1-{}", std::process::id()));
+        let report = inspect(&layout(&root));
+        let check = &report.checks[0];
+        assert_eq!(check.level, Level::Pass);
+        assert!(check.detail.contains("bin"), "{}", check.detail);
+        assert_eq!(report.exit_code(), 0);
+    }
+
+    #[test]
+    fn a_source_build_in_target_fails_with_a_fix() {
+        let root = std::env::temp_dir().join(format!("larp-doctor-slice1-src-{}", std::process::id()));
+        let layout = Layout::new(root.join("target").join("debug").join("larp.exe"));
+        let report = inspect(&layout);
+        let check = &report.checks[0];
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.fix.is_some(), "a fix is offered");
+        assert_eq!(report.exit_code(), 1);
+    }
+
+    #[test]
+    fn json_is_one_line_and_escapes_quotes_and_backslashes() {
+        let report = Report {
+            checks: vec![Check::fail(
+                "x",
+                "a \"quote\" \\ path\nand a tab\t",
+                "do \"it\"",
+            )],
+        };
+        let json = report.json();
+        assert!(!json.contains('\n'), "{json}");
+        assert!(json.contains("\"ok\":false"), "{json}");
+        assert!(json.contains("\\\"quote\\\""), "{json}");
+        assert!(json.contains("\\\\ path"), "{json}");
+        assert!(json.contains("\\n"), "{json}");
+        assert!(json.contains("\"fix\":\"do \\\"it\\\"\""), "{json}");
+    }
+
+    #[test]
+    fn shareable_output_masks_the_profile_in_both_forms() {
+        let report = Report {
+            checks: vec![Check::fail(
+                "cache",
+                r"cache is D:\Users\Example Name\game\cache and cannot be written",
+                r"allow writes to D:\Users\Example Name\game\cache",
+            )],
+        };
+        let json = report.json();
+        assert!(!json.contains("Example Name"), "{json}");
+        assert_eq!(json.matches("<user>").count(), 2, "{json}");
+    }
+}
