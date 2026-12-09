@@ -2275,9 +2275,29 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known - no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the host's `fadd` is taken to round to nearest even, which the
+/// conversion-free f16 narrowing ([`Lower::f16_bits_rne`]) assumes. D3D12
+/// requires it, so the default is on; only a startup probe that observed a
+/// mismatch sets it off, and the bit path in [`Lower::f16_bits`] then runs
+/// for nearest-even conversions as well.
+static F16_RNE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Record what the startup probe saw. `false` makes subsequent translations
+/// use the bit path for nearest-even conversions; the default, and anything
+/// that could not run the probe, keeps the conversion-free form.
+pub fn set_f16_rne_supported(supported: bool) {
+    F16_RNE.store(supported, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the conversion-free nearest-even narrowing is in use.
+#[must_use]
+pub fn f16_rne_supported() -> bool {
+    F16_RNE.load(std::sync::atomic::Ordering::Acquire)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -5284,9 +5304,10 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if !rtz {
+        if !rtz && f16_rne_supported() {
             // The nearest-even branches below are kept as the reference this
-            // conversion-free form must match; `rne_tests` compares them.
+            // conversion-free form must match; `rne_tests` compares them, and
+            // a startup probe that finds a mismatch sets `F16_RNE` off.
             return self.f16_bits_rne(f);
         }
         let c = self.cur;
@@ -15762,8 +15783,7 @@ const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
-#[cfg(test)]
-pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
+pub fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;
     let ac = a.min(0x477F_F000);

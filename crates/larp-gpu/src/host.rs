@@ -3180,6 +3180,26 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // The conversion-free f16 narrowing assumes the host's fadd rounds to
+        // nearest even. Check it on this device once, before any title shader
+        // is translated; a mismatch is the only thing that turns the fast path
+        // off. A probe that cannot run leaves the default (D3D12 requires it).
+        match crate::f16_probe::run(&device) {
+            Ok(()) => tracing::info!("f16 narrowing: conversion-free form matches on this device"),
+            Err(crate::f16_probe::Failure::Mismatch { input, got, want }) => {
+                larp_shader::emit::set_f16_rne_supported(false);
+                tracing::warn!(
+                    input = format_args!("{input:#010x}"),
+                    got = format_args!("{got:#06x}"),
+                    want = format_args!("{want:#06x}"),
+                    "f16 narrowing: the host's fadd does not match the conversion-free form; using the bit path"
+                );
+            }
+            Err(crate::f16_probe::Failure::Unavailable(why)) => tracing::debug!(
+                %why,
+                "f16 narrowing: the startup probe could not run; keeping the conversion-free form"
+            ),
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

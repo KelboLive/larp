@@ -455,12 +455,15 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(
+        larp_shader::emit::host_float_bits(),
+        larp_shader::emit::f16_rne_supported(),
+    )
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+/// [`translation_settings`], with the host's float bits and the f16
+/// conversion-free flag given so a test can prove they change the identity.
+fn translation_settings_for(float_bits: u32, f16_rne: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -472,6 +475,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
+    // The f16 conversion-free startup probe: a run that fell back to the bit
+    // path must not reuse blobs translated with the fast path.
+    hash.update(&[u8::from(f16_rne)]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -577,9 +583,10 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, true), translation_settings_for(1, true));
+        assert_ne!(translation_settings_for(1, true), translation_settings_for(0b111, true));
+        assert_eq!(translation_settings_for(0b101, true), translation_settings_for(0b101, true));
+        assert_ne!(translation_settings_for(0, true), translation_settings_for(0, false));
     }
 
     #[test]

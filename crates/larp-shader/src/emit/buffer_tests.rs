@@ -1881,14 +1881,37 @@ mod gpu {
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
     }
 
+    /// The same probe with the conversion-free form turned off: the bit
+    /// path's nearest-even branches must still match the model. This is the
+    /// fallback a startup probe selects when the host's fadd does not.
+    #[test]
+    fn f16_probe_with_the_bit_path_matches_its_model_on_the_gpu() {
+        let was = super::super::f16_rne_supported();
+        super::super::set_f16_rne_supported(false);
+        let shader = super::super::f16_probe::shader().expect("the probe shader");
+        super::super::set_f16_rne_supported(was);
+        let cases: Vec<[u32; 4]> = super::super::f16_probe::cases()
+            .into_iter()
+            .map(|x| [x, 0, 0, 0])
+            .collect();
+        run_cases(&shader, &cases, |label, [x, ..], got| {
+            let want = super::super::f16_bits_rne_model(x, false) & 0xFFFF;
+            assert_eq!(
+                got & 0xFFFF,
+                want,
+                "{label}: {x:#010x} -> {:#06x}, want {want:#06x}",
+                got & 0xFFFF
+            );
+        });
+    }
+
     /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and
     /// WARP: the conversion-free lowering (`lower.rs` `f16_bits_rne`) gives the bits of its
     /// CPU model (which `rne_tests` holds to the bit path) for every f16 tie and its
     /// neighbours over a stride of halves, both signs, the denormal, overflow and FTZ
     /// edges, infinity and NaN payloads.
     #[test]
-    fn f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu() {
-        let mut inputs = vec![
+    fn f16_narrowing_to_nearest_even_matches_its_model_on_the_gpu() {        let mut inputs = vec![
             0x0000_0000, 0x0000_0001, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001,
             0x3380_0000, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_0000, 0x477F_E000,
             0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001,

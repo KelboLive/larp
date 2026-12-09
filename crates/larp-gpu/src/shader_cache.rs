@@ -74,6 +74,9 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And the f16 conversion-free startup probe's outcome: a run that fell
+        // back to the bit path must not be served fast-path translations.
+        hash.update(&[u8::from(larp_shader::emit::f16_rne_supported())]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
