@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -24,6 +24,52 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+
+/// Whether the ask stands (`LARP_FRAME_TIMER_PRECISION=1`; off by default
+/// until measured on hardware), looked for once.
+fn timer_precision_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("LARP_FRAME_TIMER_PRECISION").is_some_and(|v| v == "1"))
+}
+
+/// Pacing waits with the system timer at its millisecond resolution: without
+/// the ask Windows' default timer period rounds every sleep up to some
+/// 15.6 ms of slop over what was asked, which a tick boundary pays in full.
+/// Raised once for the process and never let back down, as engines that pace
+/// themselves do; nothing here depends on it being raised, so the sleeps
+/// simply take their old coarse resolution without the ask.
+#[cfg(windows)]
+fn raise_timer_period() {
+    static RAISED: AtomicBool = AtomicBool::new(false);
+    if timer_precision_asked() && !RAISED.swap(true, Ordering::Relaxed) {
+        // SAFETY: winmm's own counter of asks, balanced by our raising it.
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+        tracing::info!("frame waits: the system timer asked to run at 1 ms (LARP_FRAME_TIMER_PRECISION)");
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_timer_period() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ask is looked for once and stands or falls by its word alone:
+    /// whatever the environment held when the first look came, later changes
+    /// do not move it.
+    #[test]
+    fn the_ask_is_looked_for_once() {
+        // SAFETY: this test owns the process' environment while it runs; no
+        // other thread reads it here.
+        unsafe { std::env::remove_var("LARP_FRAME_TIMER_PRECISION") };
+        let first = timer_precision_asked();
+        unsafe { std::env::set_var("LARP_FRAME_TIMER_PRECISION", if first { "0" } else { "1" }) };
+        assert_eq!(timer_precision_asked(), first, "the first look stands for the run");
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -132,6 +178,7 @@ pub(crate) extern "system" fn wait(
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
+    raise_timer_period();
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
