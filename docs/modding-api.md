@@ -534,7 +534,6 @@ buffers) should not.
 
 #include <stddef.h>
 #include <stdint.h>
-#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -732,6 +731,8 @@ The smallest useful mod: log a line, print the build at mapping time, count
 frames, and log at shutdown.
 
 ```cpp
+#include <cstdio>
+
 #include "larp_mod.h"
 
 static const larp_host_v1 *g_host = nullptr;
@@ -771,10 +772,13 @@ uint32_t __cdecl larp_mod_v1(const larp_host_v1 *host, larp_mod_v1 *entry) {
     if (!host || !entry) return LARP_ERR_INVALID;
     if (host->abi_version != LARP_MOD_ABI_V1 ||
         host->struct_size < LARP_HOST_V1_MIN) return LARP_ERR_ABI;
-    if (entry->struct_size < sizeof(larp_mod_v1)) return LARP_ERR_BUFFER;
+    // sizeof(*entry), not sizeof(larp_mod_v1): the exported entry point
+    // below is a function of the same name, and MSVC resolves the sizeof
+    // operand to it (C2070).
+    if (entry->struct_size < sizeof(*entry)) return LARP_ERR_BUFFER;
 
     *entry = {};
-    entry->struct_size = sizeof(larp_mod_v1);
+    entry->struct_size = sizeof(*entry);
     entry->abi_version = LARP_MOD_ABI_V1;
     entry->flags = 0;
     entry->id = "com.example.hello";
