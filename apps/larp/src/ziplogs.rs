@@ -432,6 +432,10 @@ pub(crate) struct EntryDigest {
     pub crc: u32,
 }
 
+/// The MS-DOS directory attribute bit; set on directory entries so
+/// extractors recreate folders that hold no files.
+const MS_DOS_DIRECTORY: u32 = 0x10;
+
 /// Writes a Store zip entry by entry; file entries are streamed once through
 /// the local-header placeholder, then the header is patched with the measured
 /// CRC and size.
@@ -463,7 +467,17 @@ impl ZipWriter {
         let size = data.len() as u64;
         let start = self.write_local(name, crc, size)?;
         self.file.write_all(data)?;
-        self.finish_entry(name, crc, size, start)
+        self.finish_entry(name, crc, size, start, 0)
+    }
+
+    /// Writes a directory entry so extractors recreate the folder even when
+    /// it holds no files. The name must end with '/', the zip convention for
+    /// directories.
+    pub(crate) fn add_directory(&mut self, name: &str) -> Result<()> {
+        debug_assert!(name.ends_with('/'), "directory entries end with '/'");
+        let start = self.write_local(name, 0, 0)?;
+        self.finish_entry(name, 0, 0, start, MS_DOS_DIRECTORY)?;
+        Ok(())
     }
 
     /// Streams `reader` into a new entry, measuring CRC and size from the same
@@ -476,7 +490,7 @@ impl ZipWriter {
         let end = self.file.stream_position()?;
         self.patch_local(start, crc, size)?;
         self.file.seek(SeekFrom::Start(end))?;
-        self.finish_entry(name, crc, size, start)
+        self.finish_entry(name, crc, size, start, 0)
     }
 
     pub(crate) fn finish(mut self) -> Result<()> {
@@ -542,6 +556,7 @@ impl ZipWriter {
         crc: u32,
         size: u64,
         start: u64,
+        external: u32,
     ) -> Result<EntryDigest> {
         if self.count >= usize::from(u16::MAX) {
             bail!(
@@ -574,7 +589,7 @@ impl ZipWriter {
         central.extend_from_slice(&0u16.to_le_bytes()); // comment len
         central.extend_from_slice(&0u16.to_le_bytes()); // disk start
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&external.to_le_bytes()); // external attrs
         central.extend_from_slice(&start.to_le_bytes());
         central.extend_from_slice(name_bytes);
         u32::try_from(self.central.len().saturating_add(central.len()))

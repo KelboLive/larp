@@ -949,6 +949,10 @@ fn write_archive<'a>(
     hook: &mut Option<Box<dyn FnMut() + 'a>>,
 ) -> Result<(u64, String)> {
     let mut zip = ziplogs::ZipWriter::create(out)?;
+    // Preserve both required folders even when empty: an extracted backup
+    // must pass `larp saves verify`, which fails without `storage`.
+    zip.add_directory("saves/")?;
+    zip.add_directory("storage/")?;
     let mut manifest = String::from("# larp saves backup manifest v1\n# blake3\tsize\tcrc\tpath\n");
     let mut bytes = 0u64;
     const MUTATE_AFTER: u64 = 64 * 1024;
@@ -1465,6 +1469,47 @@ mod tests {
             assert_eq!(u32::from_str_radix(crc, 16).unwrap(), *zip_crc);
             assert_eq!(*zip_crc, ziplogs::crc32(data));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_empty_storage_folder_survives_backup_extract_and_verify() {
+        let base = scratch("backup-empty-storage");
+        let root = base.join(TITLE_FOLDER);
+        // The reviewer's repro: a valid slot with an empty storage/ passes
+        // verify and the backup succeeds, but the archive kept no directory
+        // entries, so extracting it lost storage/ and verify then failed.
+        slot(&root, "default", "game~0123456789abcdef", "game", &[b"one"]);
+        fs::create_dir_all(root.join("storage")).unwrap();
+        assert_eq!(verify_root(&root).status, Status::Pass);
+
+        let out = base.join("out.zip");
+        let report = backup_at(&root, &out).expect("an empty storage folder still backs up");
+        assert_eq!(report.files, 2); // the slot manifest and its one blob
+
+        // Extract the way an extractor does: directory entries become
+        // folders, file entries are written under their parents.
+        let entries = read_zip(&fs::read(&out).unwrap());
+        let extracted = base.join("extracted");
+        for (name, _, data) in &entries {
+            let dest = extracted.join(name);
+            if name.ends_with('/') {
+                fs::create_dir_all(&dest).unwrap();
+            } else {
+                put(&dest, data);
+            }
+        }
+        let after = verify_root(&extracted);
+        assert_eq!(after.status, Status::Pass, "{}", messages(&after));
+
+        // Both required folders are explicit directory entries, not just
+        // implied by file paths.
+        let names = entries
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"saves/"));
+        assert!(names.contains(&"storage/"));
         let _ = fs::remove_dir_all(&base);
     }
 
