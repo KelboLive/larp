@@ -183,7 +183,7 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Check the packaged runtime layout (larp.exe in in\\); print
+    /// Check the packaged runtime layout (larp.exe in bin\\); print
     /// PASS/WARN/FAIL with fixes.
     Doctor {
         /// Print the checks as JSON.
@@ -425,7 +425,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -611,6 +611,29 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn generated_help_has_no_control_bytes() {
+        // The doc comments become clap's help text: a stray control byte
+        // there (0x08 once did, inside the doctor's folder name) renders
+        // as garbage in `--help`. Render every help text, top level and
+        // each subcommand, and require printable text plus the line
+        // breaks clap emits.
+        fn check(cmd: &mut clap::Command, path: &str) {
+            let help = cmd.render_help().to_string();
+            for (i, c) in help.chars().enumerate() {
+                assert!(
+                    c == '\n' || c == '\t' || (c as u32) >= 0x20,
+                    "{path}: help contains control byte U+{:04X} at char {i}",
+                    c as u32
+                );
+            }
+            for sub in cmd.get_subcommands_mut() {
+                check(sub, &format!("{path} {}", sub.get_name()));
+            }
+        }
+        check(&mut Cli::command(), "larp");
     }
 }
 
