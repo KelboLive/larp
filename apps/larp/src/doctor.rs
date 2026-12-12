@@ -191,17 +191,34 @@ fn check_exe_location(layout: &Layout) -> Check {
             ),
         );
     }
-    // A source build under `target\<profile>\` is a supported way to run: the
-    // runtime looks for `target\shader-replace` by itself (troubleshooting 2D).
-    let source_build = folder.is_some_and(|n| {
-        n.eq_ignore_ascii_case("debug") || n.eq_ignore_ascii_case("release")
-    }) && layout
+    // A source build is a supported way to run: the runtime looks for
+    // `target/shader-replace` by itself (troubleshooting 2D). Two layouts count:
+    // - plain profiles: `target\debug\` or `target\release\` directly under root
+    // - target triples: `target\<triple>\debug\` or `target\<triple>\release\`,
+    //   which Cargo produces with `--target`. Match exact triple names so an
+    //   unrelated folder that merely sits next to the exe still fails.
+    let under_target = layout
         .bin
         .parent()
         .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("target"));
-    if source_build {
+    let profile_folder = folder
+        .is_some_and(|n| n.eq_ignore_ascii_case("debug") || n.eq_ignore_ascii_case("release"));
+    let inside_triple_dir = layout
+        .bin
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|name| {
+            name.to_string_lossy()
+                .as_ref()
+                .eq_ignore_ascii_case("x86_64-pc-windows-msvc")
+                || name
+                    .to_string_lossy()
+                    .as_ref()
+                    .eq_ignore_ascii_case("aarch64-pc-windows-msvc")
+        });
+
+    if (profile_folder && under_target) || (inside_triple_dir && profile_folder) {
         return Check::pass(
             "larp.exe location",
             format!(
@@ -242,12 +259,45 @@ mod tests {
 
     #[test]
     fn a_source_build_in_target_passes_as_a_source_build() {
-        let root = std::env::temp_dir().join(format!("larp-doctor-slice1-src-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("larp-doctor-slice1-src-{}", std::process::id()));
         for profile in ["debug", "release"] {
             let layout = Layout::new(root.join("target").join(profile).join("larp.exe"));
             let report = inspect(&layout);
             let check = &report.checks[0];
             assert_eq!(check.level, Level::Pass, "{profile}");
+            assert!(check.detail.contains("source build"), "{}", check.detail);
+            assert_eq!(report.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn a_source_build_in_target_triple_passes_as_a_source_build() {
+        // Test both common Windows MSVC triples plus any named profile under them
+        let root =
+            std::env::temp_dir().join(format!("larp-doctor-slice2-triple-{}", std::process::id()));
+        for triple_profile in [
+            ("x86_64-pc-windows-msvc", "debug"),
+            ("x86_64-pc-windows-msvc", "release"),
+            ("aarch64-pc-windows-msvc", "release"),
+        ] {
+            let layout = Layout::new(
+                root.join("target")
+                    .join(triple_profile.0)
+                    .join(triple_profile.1)
+                    .join("larp.exe"),
+            );
+            let report = inspect(&layout);
+            let check = &report.checks[0];
+            assert_eq!(check.level, Level::Pass);
+            assert!(
+                check.detail.contains("source build"),
+                "{} {} {:?}: {}",
+                triple_profile.0,
+                triple_profile.1,
+                layout.exe.display(),
+                check.detail
+            );
             assert!(check.detail.contains("source build"), "{}", check.detail);
             assert_eq!(report.exit_code(), 0);
         }
