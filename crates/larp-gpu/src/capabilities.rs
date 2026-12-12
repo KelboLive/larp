@@ -796,11 +796,7 @@ fn redact_user_paths(text: &str) -> String {
         let start = at + offset;
         out.push_str(&text[at..start + marker_len]);
         let mut end = start + marker_len;
-        while end < text.len() {
-            let byte = text.as_bytes()[end];
-            if matches!(byte, b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\n' | b'\r') {
-                break;
-            }
+        while end < text.len() && !matches!(text.as_bytes()[end], b'\\' | b'/' | b'"' | b'\'' | b'\n' | b'\r') {
             end += 1;
         }
         if end > start + marker_len {
@@ -2019,6 +2015,29 @@ mod tests {
             assert!(redacted.contains("<user>"), "{text} -> {redacted}");
         }
         assert_eq!(redact("no user here"), "no user here");
+    }
+
+    /// PR #1883 review follow-up (TaylorIsBlue): a Windows account whose name
+    /// contains a space ("Default Account", "John Doe") used to leak its second
+    /// word into gpu-report.txt because scanning stopped at the first space after
+    /// the marker. Space is no longer a segment terminator; masking stops only at
+    /// path separators or quotes.
+    #[test]
+    fn profile_names_with_spaces_are_fully_masked() {
+        for text in [
+            r"C:\Users\alex smith\Desktop\logs.txt",
+            r"D:\Users\John Doe\game-data.zip",
+            "/home/bob builder/game-data.zip",
+        ] {
+            let redacted = redact(text);
+            assert!(!redacted.contains("alex"), "{text} -> {redacted}");
+            assert!(!redacted.contains("smith"), "{text} -> {redacted}");
+            assert!(redacted.contains("<user>"), "{text} -> {redacted}");
+        }
+        // A hyphen inside a segment is not a terminator either.
+        let hyphenated = redact(r"C:\Users\Test-user\logs.txt");
+        assert!(!hyphenated.contains("Test"), "{hyphenated}");
+        assert!(hyphenated.contains("<user>"), "{hyphenated}");
     }
 
     #[test]
