@@ -135,6 +135,49 @@ pub enum Mode {
     Boost = 2,
 }
 
+/// `LARP_REFLEX_MIN_INTERVAL_US`: the shortest frame the driver's sleep
+/// allows, in microseconds (a cap on how fast frames may come; NVIDIA's own
+/// example, 10000, limits a title to 100 a second). 0 or nothing set: no
+/// limit, as before. An unparsable value is refused with a line and the
+/// limit stays off rather than the run failing over it.
+fn asked_minimum_interval() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_REFLEX_MIN_INTERVAL_US") {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(us) => us,
+            Err(why) => {
+                tracing::warn!("settings: LARP_REFLEX_MIN_INTERVAL_US={text:?} is not a number of microseconds ({why}), the sleep takes no minimum interval");
+                0
+            }
+        },
+        Err(_) => 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Parsing one word of the environment's ask into an interval: none for
+    /// empty and not-a-number (the limit stays off), the number otherwise.
+    fn parse(text: &str) -> Option<u32> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed.parse::<u32>().ok()
+    }
+
+    #[test]
+    fn unparsable_and_empty_asks_take_no_interval() {
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("   "), None);
+        assert_eq!(parse("fast"), None);
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse("1e6"), None);
+        assert_eq!(parse("16667"), Some(16_667));
+        assert_eq!(parse(" 5000\n"), Some(5_000));
+    }
+}
+
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
@@ -203,18 +246,21 @@ fn give(wanted: u8) {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
+            let min_interval = if on { asked_minimum_interval() } else { 0 };
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: min_interval,
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
             };
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
-            // takes it.
+            // takes it. Through Streamline the fields are not used (its own
+            // reflex takes no minimum interval), so the ask only stands on
+            // the driver's NVAPI path.
             let status = if api.streamline {
                 crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
             } else {
