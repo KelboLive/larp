@@ -194,6 +194,7 @@ pub fn marker_path(cache_dir: &Path) -> PathBuf {
 /// starts and removed when `run` returns; a process that is killed leaves
 /// it, and the next start of the same executable asks for one Safe Mode
 /// run.
+#[derive(Clone)]
 pub struct CrashMarker {
     path: PathBuf,
     exe: Executable,
@@ -242,7 +243,10 @@ impl CrashMarker {
         }
     }
 
-    /// Removes the marker after a clean return from `run`.
+    /// Removes the marker: after a clean return from `run`, and again when
+    /// an orderly shutdown begins, before `TerminateProcess` skips the
+    /// cleanup after `run` returns. Removing a marker that is already gone
+    /// is not an error.
     pub fn clear(&self) {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
@@ -689,6 +693,36 @@ mod tests {
         assert!(next.take_previous(), "the next start is Safe Mode");
         assert!(!next.path.exists(), "the marker is consumed");
         assert!(!next.take_previous(), "only one start is forced");
+    }
+
+    #[test]
+    fn an_orderly_close_clears_the_marker_before_the_next_launch() {
+        let dir = Scratch::new("orderly-close");
+        let exe = write_exe(dir.path(), b"build 1");
+        let cache = dir.path().join("cache");
+        let marker = CrashMarker::new(&cache, &exe).expect("a marker");
+        marker.arm();
+        assert!(marker.path.exists(), "armed before the title starts");
+
+        // What an orderly title close does before it ends the process: the
+        // launcher registers this very hook (`main.rs`), and the shutdown
+        // runs it before `TerminateProcess` skips the cleanup after `run`
+        // returns. A normal window close must not force Safe Mode on the
+        // next launch.
+        let registered = marker.clone();
+        larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(move || registered.clear()));
+        larp_hle::modules::lifecycle::run_orderly_shutdown_hooks();
+        assert!(
+            !marker.path.exists(),
+            "removed when the orderly shutdown begins"
+        );
+
+        // The relaunch (or any next start) reads no marker: it starts plain.
+        let relaunched = CrashMarker::new(&cache, &exe).expect("a marker");
+        assert!(
+            !relaunched.take_previous(),
+            "a normal close does not ask for Safe Mode"
+        );
     }
 
     #[test]

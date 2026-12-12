@@ -390,9 +390,15 @@ fn main() -> Result<()> {
             }
             // Armed only for an executing run; `run` returning (Ok or Err)
             // is a clean exit, so the marker goes. A killed process leaves
-            // it for the next start.
+            // it for the next start. An orderly title close ends the process
+            // through `TerminateProcess`, which skips the cleanup after `run`
+            // returns, so the clear is also registered to run when the
+            // shutdown begins: a normal window close must not force Safe
+            // Mode on the next launch.
             if let Some(marker) = &marker {
                 marker.arm();
+                let marker = marker.clone();
+                larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(move || marker.clear()));
             }
             let result = run::run(
                 &exe,
