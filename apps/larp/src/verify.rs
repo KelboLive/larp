@@ -244,6 +244,10 @@ pub struct Facts {
     pub manifest: bool,
     pub rpfs: Vec<String>,
     pub pack_rpfs: Option<usize>,
+    /// Entries under `pack/` the walk could not read (permission errors,
+    /// broken links, traversal loops). Any of them makes `pack_rpfs`
+    /// partial, so the pack check must not claim a complete count.
+    pub pack_scan_errors: usize,
     pub inside_repo: bool,
 }
 
@@ -274,7 +278,11 @@ pub fn collect(game_dir: &Path) -> Facts {
         0
     };
     let pack_dir = game_dir.join(PACK_DIR);
-    facts.pack_rpfs = pack_dir.is_dir().then(|| count_files(&pack_dir, "rpf"));
+    if pack_dir.is_dir() {
+        let (count, errors) = count_files(&pack_dir, "rpf");
+        facts.pack_rpfs = Some(count);
+        facts.pack_scan_errors = errors;
+    }
     facts.manifest = game_dir.join(MANIFEST).is_file();
     if let Ok(entries) = std::fs::read_dir(game_dir) {
         for entry in entries.flatten() {
@@ -472,6 +480,14 @@ pub fn evaluate(
     }
 
     match facts.pack_rpfs {
+        Some(count) if facts.pack_scan_errors > 0 => checks.push(Check::warn(
+            "pack",
+            format!(
+                "{PACK_DIR} ({count} .rpf archives, scan incomplete: {} unreadable entrie(s))",
+                facts.pack_scan_errors
+            ),
+            "Fix the unreadable entries under pack/ (permissions or broken links) and re-run larp verify; a partial scan cannot confirm every archive is present.",
+        )),
         Some(count) if count > 0 => checks.push(Check::pass(
             "pack",
             format!("{PACK_DIR} ({count} .rpf archives)"),
@@ -572,20 +588,29 @@ fn count_children(dir: &Path, extension: &str) -> usize {
 }
 
 /// Files with `extension` below `dir`, following directory links (a symlink
-/// farm is a supported way to assemble a dump).
-fn count_files(dir: &Path, extension: &str) -> usize {
-    WalkDir::new(dir)
-        .follow_links(true)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case(extension))
-        })
-        .count()
+/// farm is a supported way to assemble a dump). Returns the count and the
+/// number of entries the walk could not read: permission errors, broken
+/// links and traversal loops surface as errors instead of being dropped,
+/// so a partial scan can never be reported as a complete count.
+fn count_files(dir: &Path, extension: &str) -> (usize, usize) {
+    let mut count = 0;
+    let mut errors = 0;
+    for entry in WalkDir::new(dir).follow_links(true) {
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => {
+                if entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case(extension))
+                {
+                    count += 1;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => errors += 1,
+        }
+    }
+    (count, errors)
 }
 
 /// BLAKE3 of the file's bytes, as `larp_loader::prepare` computes it.
@@ -668,6 +693,30 @@ mod tests {
             std::fs::create_dir_all(parent).expect("the scratch parent");
         }
         std::fs::write(path, b"").expect("the scratch file");
+    }
+
+    /// Creates the directory symlink `link -> target`, returning `false`
+    /// when the platform refuses (Windows without the symlink privilege),
+    /// so callers skip honestly instead of flaking.
+    fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_dir(target, link);
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(target, link);
+        match result {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping: the platform refused to create a symlink: {error}");
+                false
+            }
+            Err(error) => {
+                panic!(
+                    "creating the symlink {} -> {}: {error}",
+                    link.display(),
+                    target.display()
+                )
+            }
+        }
     }
 
     fn ttdb_dir_path(dir: &Path) -> PathBuf {
@@ -972,6 +1021,81 @@ mod tests {
         assert_eq!(status(&report, "pack"), Status::Warn);
         assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A traversal loop must surface as a counted error, never be dropped:
+    /// the pack check downgrades from PASS to WARN (and FAIL under strict)
+    /// so a partial scan cannot pass verification.
+    #[test]
+    fn a_link_loop_is_an_error_and_downgrades_the_pack_check() {
+        let dir = fake_dump("link-loop");
+        let pack = dir.join(PACK_DIR);
+        // A symlink pointing at its own parent directory: walkdir must
+        // detect the loop and yield an error for it.
+        if !try_symlink_dir(&pack, &pack.join("self")) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let facts = collect(&dir);
+        // The one real archive still counts; the loop is reported, not
+        // silently dropped.
+        assert_eq!(facts.pack_rpfs, Some(1), "{facts:?}");
+        assert!(facts.pack_scan_errors >= 1, "{facts:?}");
+        let report = evaluate(&facts, false, supported);
+        // A partial scan must never PASS.
+        assert_eq!(status(&report, "pack"), Status::Warn, "{report:?}");
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "pack" && check.detail.contains("scan incomplete") }),
+            "{report:?}"
+        );
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(evaluate(&facts, true, supported).exit_status, 1, "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable subtree must surface as a counted error too: the check
+    /// downgrades instead of passing on a partial count. Unix-only because
+    /// the portable way to deny a directory listing is the mode bits; the
+    /// link-loop fixture covers the same path elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subtree_is_an_error_and_downgrades_the_pack_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fake_dump("unreadable-subtree");
+        let locked = dir.join(PACK_DIR).join("locked");
+        touch(&locked.join("hidden.rpf"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("locking the subtree");
+        // A process that can read anything (e.g. root) would not produce the
+        // error; skip honestly instead of flaking.
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("skipping: this process can read a 0o000 directory");
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let facts = collect(&dir);
+        // The readable archive still counts; the unreadable subtree is
+        // reported as an error, not silently dropped.
+        assert_eq!(facts.pack_rpfs, Some(1), "{facts:?}");
+        assert!(facts.pack_scan_errors >= 1, "{facts:?}");
+        let report = evaluate(&facts, false, supported);
+        assert_eq!(status(&report, "pack"), Status::Warn, "{report:?}");
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| { check.id == "pack" && check.detail.contains("scan incomplete") }),
+            "{report:?}"
+        );
+        assert_eq!(report.exit_status, 0, "{report:?}");
+        assert_eq!(evaluate(&facts, true, supported).exit_status, 1, "{report:?}");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))
+            .expect("unlocking the subtree");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
